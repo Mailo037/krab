@@ -41,6 +41,8 @@ pub enum UserEvent {
     TrayClick,
     RecordingDone(Result<PathBuf, String>),
     TextExtracted(Result<String, String>),
+    /// An upload finished: the link, or why it failed.
+    Uploaded(Result<String, String>),
     /// Boxes over sensitive text in the selection, or why there are none.
     Redacted(Result<Vec<crate::geom::RectF>, String>),
     /// A snip was added to the history (refresh the tray menu).
@@ -952,6 +954,16 @@ impl App {
                 std::thread::spawn(move || {
                     let _ =
                         proxy.send_event(UserEvent::TextExtracted(crate::ocr::extract_text(&img)));
+                });
+            }
+            Finish::Upload => {
+                self.remember(&img, None);
+                self.busy += 1;
+                let proxy = self.proxy.clone();
+                let keep = self.cfg.upload_keep.clone();
+                std::thread::spawn(move || {
+                    let _ =
+                        proxy.send_event(UserEvent::Uploaded(crate::upload::upload(&img, &keep)));
                 });
             }
         }
@@ -2438,6 +2450,22 @@ impl ApplicationHandler<UserEvent> for App {
                         None,
                     ),
                     Err(e) => self.toast(el, "Could not read text".into(), e, None, None),
+                }
+            }
+            UserEvent::Uploaded(result) => {
+                self.busy = self.busy.saturating_sub(1);
+                match result {
+                    Ok(link) => match output::copy_text(&link) {
+                        Ok(()) => self.toast(el, "Link copied".into(), link, None, None),
+                        Err(e) => self.toast(
+                            el,
+                            "Uploaded, but could not copy".into(),
+                            format!("{link} ({e})"),
+                            None,
+                            None,
+                        ),
+                    },
+                    Err(e) => self.toast(el, "Could not upload".into(), e, None, None),
                 }
             }
             UserEvent::Redacted(result) => {

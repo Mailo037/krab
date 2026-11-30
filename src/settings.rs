@@ -73,6 +73,7 @@ enum Choice {
     Audio,
     Encoder,
     ToastSize,
+    Upload,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +115,13 @@ const AUDIO: [(&str, &str); 4] = [
 const ENCODERS: [(&str, &str); 2] = [("auto", "Graphics card"), ("software", "CPU")];
 const TOAST_SIZES: [(&str, &str); 3] =
     [("small", "Small"), ("medium", "Medium"), ("large", "Large")];
+const UPLOAD_KEEP: [(&str, &str); 5] = [
+    ("1h", "1h"),
+    ("12h", "12h"),
+    ("24h", "1 day"),
+    ("72h", "3 days"),
+    ("forever", "Always"),
+];
 
 impl Choice {
     fn options(self) -> &'static [(&'static str, &'static str)] {
@@ -125,6 +133,7 @@ impl Choice {
             Choice::Audio => &AUDIO,
             Choice::Encoder => &ENCODERS,
             Choice::ToastSize => &TOAST_SIZES,
+            Choice::Upload => &UPLOAD_KEEP,
         }
     }
 
@@ -143,6 +152,7 @@ impl Choice {
             Choice::Audio => &cfg.record_audio,
             Choice::Encoder => &cfg.record_encoder,
             Choice::ToastSize => &cfg.toast_size,
+            Choice::Upload => &cfg.upload_keep,
         }
     }
 
@@ -155,6 +165,7 @@ impl Choice {
             Choice::Audio => cfg.record_audio = v.into(),
             Choice::Encoder => cfg.record_encoder = v.into(),
             Choice::ToastSize => cfg.toast_size = v.into(),
+            Choice::Upload => cfg.upload_keep = v.into(),
         }
     }
 }
@@ -315,6 +326,7 @@ impl Settings {
                     Row::Toggle(Toggle::Border),
                     Row::Toggle(Toggle::Frame),
                     Row::Toggle(Toggle::History),
+                    Row::Choice(Choice::Upload, "Uploaded links last"),
                 ],
             ),
             ("Notifications", notifications),

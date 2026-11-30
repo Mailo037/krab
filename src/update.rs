@@ -208,7 +208,7 @@ fn tmp_path(exe: &Path) -> PathBuf {
 
 // ---- network ----------------------------------------------------------------
 
-fn curl() -> Command {
+pub(crate) fn curl() -> Command {
     let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     cmd.args(["--fail", "--silent", "--show-error", "--location"])
         .args(["--proto", "=https", "--connect-timeout", "15"])
@@ -218,7 +218,7 @@ fn curl() -> Command {
     cmd
 }
 
-fn run(mut cmd: Command) -> Result<Vec<u8>, String> {
+pub(crate) fn run(mut cmd: Command) -> Result<Vec<u8>, String> {
     let out = cmd.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             "curl is not installed - install it to receive updates".to_string()

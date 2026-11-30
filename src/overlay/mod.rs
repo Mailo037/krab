@@ -139,6 +139,8 @@ pub enum Finish {
     OpenExternal,
     ExtractText,
     Pin,
+    /// Upload to a free image host and copy the link.
+    Upload,
 }
 
 pub enum Outcome {
@@ -1935,6 +1937,7 @@ impl Overlay {
             'c' => self.confirm(),
             's' if self.sel.is_some() && self.ui.kind == Kind::Snip => self.finish(Finish::SaveAs),
             't' if self.sel.is_some() && self.ui.kind == Kind::Snip => self.finish(Finish::Pin),
+            'u' if self.sel.is_some() && self.ui.kind == Kind::Snip => self.finish(Finish::Upload),
             'z' if self.mods.shift => self.redo(),
             'z' => self.undo(),
             'y' => self.redo(),

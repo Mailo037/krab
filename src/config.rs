@@ -41,6 +41,8 @@ pub struct Config {
     pub toast_position: String,
     /// How big notifications are: small, medium or large.
     pub toast_size: String,
+    /// How long uploaded snips stay online: 1h, 12h, 24h, 72h or forever.
+    pub upload_keep: String,
     /// Draw a border around every snip.
     pub border: bool,
     pub border_color: String,
@@ -95,6 +97,7 @@ impl Default for Config {
             notifications: true,
             toast_position: "bottom-right".into(),
             toast_size: "medium".into(),
+            upload_keep: "24h".into(),
             border: false,
             border_color: theme::ACCENT.to_hex_string(),
             border_width: 2,
@@ -215,6 +218,7 @@ impl Config {
             .key()
             .into();
         self.toast_size = crate::hud::ToastSize::parse(&self.toast_size).key().into();
+        self.upload_keep = crate::upload::normalize(&self.upload_keep).into();
         self.file_format = match self.file_format.to_ascii_lowercase().as_str() {
             "jpg" | "jpeg" => "jpg".into(),
             "bmp" => "bmp".into(),
@@ -250,6 +254,7 @@ impl Config {
              # color_format:    hex | rgb | hsl (what the colour picker copies)\n\
              # toast_position:  top-left | top-center | top-right | bottom-left | bottom-center | bottom-right\n\
              # toast_size:      small | medium | large (how big notifications are)\n\
+             # upload_keep:     1h | 12h | 24h | 72h | forever (how long uploaded snips stay online)\n\
              # frame_colors:   two colours for the background of framed snips\n\
              # precapture_windows: true keeps covered windows as they were when the snip started\n\
              # auto_update:     true installs new versions automatically, false only via `krab --update`\n\n{body}"

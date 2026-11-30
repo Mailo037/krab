@@ -25,3 +25,4 @@ pub mod scroll;
 pub mod settings;
 pub mod trace;
 pub mod update;
+pub mod upload;

@@ -90,6 +90,7 @@ Everything the Windows Snipping Tool does day to day, plus a few things it does 
 | Copy text from screen: select an area, its text is on the clipboard | yes (`Alt+Shift+T`, `krab --text`) |
 | Scrolling capture: one tall image of a long page | yes - Krab scrolls by itself on Windows, elsewhere you scroll |
 | Pin a snip to the screen (always on top, zoomable) | yes |
+| Upload a snip and copy the link (free, no account; deleted after 1h-3 days, or kept for good) | yes (`Ctrl+U`, needs `curl`) - anyone with the link can see it |
 | Recent snips in the tray menu | yes |
 | Screen recording | yes, MP4 with ffmpeg (encoded on the graphics card when possible) or GIF without |
 | Sound in recordings: what the computer plays and / or the microphone | yes, MP4 only - see notes below |
@@ -250,6 +251,7 @@ krab --text               # select a paragraph, its text is on the clipboard
 | `K` `N` `M` `G` `U` | callout, step number, measure, blur, magnifier |
 | `F` | background frame on / off |
 | `Ctrl+T` | pin to the screen |
+| `Ctrl+U` | upload and copy the link |
 | arrow keys (`Shift` = 10 px, `Ctrl` = resize) | nudge the selection, or the picked markup |
 | `Shift` while drawing | straight strokes, 45 degree lines, squares and circles |
 | click markup (`V` tool), or right click it with any tool | pick it: drag to move, handles to resize (`Shift` keeps the ratio), colour and size buttons restyle it |

@@ -83,9 +83,11 @@ pub enum Icon {
     ToFront,
     /// Send to back: the filled square lies underneath.
     ToBack,
+    /// Send the snip away (upload): an arrow leaving a tray.
+    Upload,
 }
 
-const COUNT: usize = Icon::ToBack as usize + 1;
+const COUNT: usize = Icon::Upload as usize + 1;
 
 /// (stroked geometry, filled geometry)
 pub fn source(icon: Icon) -> (&'static str, &'static str) {
@@ -141,6 +143,7 @@ pub fn source(icon: Icon) -> (&'static str, &'static str) {
             "P 3.2 18 13.5 18 20 4 20 4 6 10.5 6 P 2.4 14.5 4 20 4 20 9.5 M19.2 4.8 L11 13",
             "",
         ),
+        Icon::Upload => ("M12 15 L12 4.4 P 2.4 7.5 9 12 4.5 16.5 9 M5 19.5 L19 19.5", ""),
         Icon::Save => (
             "M12 4 L12 14.6 P 2.4 7.5 10.5 12 15 16.5 10.5 M5 19.5 L19 19.5",
             "",
@@ -421,6 +424,7 @@ pub const ALL: [Icon; COUNT] = [
     Icon::Trash,
     Icon::ToFront,
     Icon::ToBack,
+    Icon::Upload,
 ];
 
 /// Draw `icon` centered on `center`, fitted to a `size` x `size` box.
