@@ -1,25 +1,14 @@
 //! Upload a snip to a free image host and get a link back.
 //!
-//! Two hosts, both free and without an account:
-//! - Litterbox deletes the image again after 1, 12, 24 or 72 hours.
-//! - Catbox keeps it for good (it cannot be deleted later).
-//!
-//! Anyone who has the link can see the image.
+//! The host is uguu.se: free, no account, and the image is deleted again
+//! after 3 hours. Anyone who has the link can see the image.
 
 use crate::output::Image;
 
-/// How long an uploaded snip stays online: `1h`, `12h`, `24h`, `72h` or
-/// `forever`.
-pub const KEEP: [&str; 5] = ["1h", "12h", "24h", "72h", "forever"];
-
-/// A known value of [`KEEP`]; anything else becomes `24h`.
-pub fn normalize(keep: &str) -> &'static str {
-    let k = keep.trim().to_ascii_lowercase();
-    KEEP.iter().copied().find(|v| *v == k).unwrap_or("24h")
-}
+const HOST: &str = "https://uguu.se/upload?output=text";
 
 /// Upload `img` as PNG and return the link.
-pub fn upload(img: &Image, keep: &str) -> Result<String, String> {
+pub fn upload(img: &Image) -> Result<String, String> {
     let bytes = img.encode("png", 92)?;
     let path = std::env::temp_dir().join(format!(
         "krab-upload-{}-{}.png",
@@ -27,25 +16,18 @@ pub fn upload(img: &Image, keep: &str) -> Result<String, String> {
         chrono::Local::now().format("%H%M%S%3f")
     ));
     std::fs::write(&path, bytes).map_err(|e| format!("could not write a temporary file: {e}"))?;
-    let result = send(&path, normalize(keep));
+    let result = send(&path);
     let _ = std::fs::remove_file(&path);
     result
 }
 
-fn send(path: &std::path::Path, keep: &str) -> Result<String, String> {
+fn send(path: &std::path::Path) -> Result<String, String> {
     let mut cmd = crate::update::curl();
-    cmd.args(["--max-time", "120"])
-        .args(["--form-string", "reqtype=fileupload"]);
-    if keep == "forever" {
-        cmd.arg("https://catbox.moe/user/api.php");
-    } else {
-        cmd.arg("--form-string")
-            .arg(format!("time={keep}"))
-            .arg("https://litterbox.catbox.moe/resources/internals/api.php");
-    }
+    cmd.args(["--max-time", "120"]);
     // `-F name=@file` reads the file; the path is ours, not user input.
     cmd.arg("--form")
-        .arg(format!("fileToUpload=@{}", path.display()));
+        .arg(format!("files[]=@{}", path.display()))
+        .arg(HOST);
     let out = crate::update::run(cmd).map_err(|e| {
         if e.starts_with("curl is not installed") {
             "curl is not installed - install it to upload snips".into()
@@ -75,22 +57,15 @@ mod tests {
     #[test]
     fn link_or_error() {
         assert_eq!(
-            parse_link("https://litter.catbox.moe/abc123.png\n"),
-            Ok("https://litter.catbox.moe/abc123.png".into())
+            parse_link("https://h.uguu.se/abc123.png\n"),
+            Ok("https://h.uguu.se/abc123.png".into())
         );
         assert!(parse_link("").is_err());
         assert!(parse_link("Internal error").is_err());
         assert!(parse_link("https://a b").is_err());
     }
 
-    #[test]
-    fn keep_values() {
-        assert_eq!(normalize("1H"), "1h");
-        assert_eq!(normalize("forever"), "forever");
-        assert_eq!(normalize("week"), "24h");
-    }
-
-    /// Uploads a tiny image to Litterbox (gone after an hour).
+    /// Uploads a tiny image (deleted by the host after 3 hours).
     /// Run with `cargo test -- --ignored`.
     #[test]
     #[ignore]
@@ -100,7 +75,7 @@ mod tests {
             h: 1,
             rgba: vec![255, 0, 0, 255],
         };
-        let link = upload(&img, "1h").unwrap();
+        let link = upload(&img).unwrap();
         assert!(link.starts_with("https://"), "{link}");
     }
 }

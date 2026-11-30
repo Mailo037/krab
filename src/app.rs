@@ -960,10 +960,8 @@ impl App {
                 self.remember(&img, None);
                 self.busy += 1;
                 let proxy = self.proxy.clone();
-                let keep = self.cfg.upload_keep.clone();
                 std::thread::spawn(move || {
-                    let _ =
-                        proxy.send_event(UserEvent::Uploaded(crate::upload::upload(&img, &keep)));
+                    let _ = proxy.send_event(UserEvent::Uploaded(crate::upload::upload(&img)));
                 });
             }
         }

@@ -90,7 +90,7 @@ Everything the Windows Snipping Tool does day to day, plus a few things it does 
 | Copy text from screen: select an area, its text is on the clipboard | yes (`Alt+Shift+T`, `krab --text`) |
 | Scrolling capture: one tall image of a long page | yes - Krab scrolls by itself on Windows, elsewhere you scroll |
 | Pin a snip to the screen (always on top, zoomable) | yes |
-| Upload a snip and copy the link (free, no account; deleted after 1h-3 days, or kept for good) | yes (`Ctrl+U`, needs `curl`) - anyone with the link can see it |
+| Upload a snip and copy the link (free, no account, to uguu.se; deleted after 3 hours) | yes (`Ctrl+U`, needs `curl`) - anyone with the link can see it |
 | Recent snips in the tray menu | yes |
 | Screen recording | yes, MP4 with ffmpeg (encoded on the graphics card when possible) or GIF without |
 | Sound in recordings: what the computer plays and / or the microphone | yes, MP4 only - see notes below |
