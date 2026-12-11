@@ -42,11 +42,15 @@ fn qr_code_is_decoded() {
 }
 
 #[test]
-fn qr_code_wins_when_there_is_no_text_engine_result() {
-    // Whatever the OCR engine makes of a QR code, the payload must be in the result.
-    let img = qr_image("krab:hello", 8);
+fn qr_payload_is_copied_exactly() {
+    let mut img = qr_image("krab:hello", 8);
+    let mut px = vec![0xFFFF_FFFF; (img.w * 90) as usize];
+    let mut c = Canvas::new(&mut px, img.w, 90);
+    text::ui().draw(&mut c, "Do not copy", 20.0, 60.0, 26.0, Color::BLACK);
+    img.rgba.extend(argb_to_rgba(&px));
+    img.h += 90;
     let text = ocr::extract_text(&img).expect("QR payload is enough for success");
-    assert!(text.contains("krab:hello"), "{text:?}");
+    assert_eq!(text, "krab:hello");
 }
 
 /// Needs an OCR engine (built into Windows; `tesseract` elsewhere), so it is

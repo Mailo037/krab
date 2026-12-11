@@ -90,7 +90,7 @@ Everything the Windows Snipping Tool does day to day, plus a few things it does 
 | Copy text from screen: select an area, its text is on the clipboard | yes (`Alt+Shift+T`, `krab --text`) |
 | Scrolling capture: one tall image of a long page | yes - Krab scrolls by itself on Windows, elsewhere you scroll |
 | Pin a snip to the screen (always on top, zoomable) | yes |
-| Upload a snip and copy the link (free, no account, to uguu.se; deleted after 3 hours) | yes (`Ctrl+U`, needs `curl`) - anyone with the link can see it |
+| Upload a snip and copy the link (free, no account, to tmpfiles.org; deleted after 3 hours) | yes (`Ctrl+U`, needs `curl`) - anyone with the link can see it |
 | Recent snips in the tray menu | yes |
 | Screen recording | yes, MP4 with ffmpeg (encoded on the graphics card when possible) or GIF without |
 | Sound in recordings: what the computer plays and / or the microphone | yes, MP4 only - see notes below |
@@ -157,7 +157,8 @@ settings. Screen capture on Wayland uses PipeWire 1.0 or newer.
 
 **Text extraction** uses the OCR engine built into Windows. On macOS and Linux it calls
 [`tesseract`](https://github.com/tesseract-ocr/tesseract) if it is installed. QR codes are decoded by Krab itself
-on every platform.
+on every platform. In rectangle mode, click a QR code marked by four corners to copy its contents.
+Text extraction copies only decoded payloads when the selection contains QR codes. Otherwise it reads ordinary text.
 
 **Recording** writes H.264 MP4 when `ffmpeg` is on your `PATH`, and animated GIF otherwise. Krab tries the
 graphics card's encoder first (NVIDIA NVENC, Intel Quick Sync, AMD AMF, Apple VideoToolbox) and falls back to

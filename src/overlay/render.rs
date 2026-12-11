@@ -557,6 +557,26 @@ impl Overlay {
         let mask = self.sel.as_ref().and_then(|sel| sel.mask.as_ref());
         let idle = f.idle;
 
+        if matches!(self.drag, Drag::None) {
+            for (bounds, _) in self.qr_targets() {
+                let r = self.rect_to_screen(bounds).inflate(5.0 * s);
+                let arm = (18.0 * s).min(r.w.min(r.h) * 0.25);
+                let color = if bounds.contains(self.cursor) {
+                    Color::WHITE
+                } else {
+                    theme::ACCENT
+                };
+                for (x, dx) in [(r.x, arm), (r.right(), -arm)] {
+                    for (y, dy) in [(r.y, arm), (r.bottom(), -arm)] {
+                        let corner = Pt::new(x, y);
+                        for (width, ink) in [(5.0, Color::rgba(0, 0, 0, 180)), (3.0, color)] {
+                            c.line(corner, Pt::new(x + dx, y), width * s, ink);
+                            c.line(corner, Pt::new(x, y + dy), width * s, ink);
+                        }
+                    }
+                }
+            }
+        }
         // --- selection chrome -----------------------------------------------
         if let Some(r) = f
             .hover_target

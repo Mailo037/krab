@@ -152,6 +152,7 @@ pub enum Outcome {
     Record(RectI),
     /// Put text on the clipboard; the overlay stays open.
     CopyText(String),
+    CopyQr(String),
     /// Find sensitive text in this image of the selection; the answer comes
     /// back through [`Overlay::apply_redactions`].
     Redact(Image),
@@ -322,6 +323,8 @@ struct TextEdit {
 pub struct Overlay {
     /// The screenshot at the size it is displayed at.
     px: Vec<u32>,
+    qr_pending: Option<std::sync::mpsc::Receiver<Vec<crate::ocr::QrCode>>>,
+    qr_codes: Vec<crate::ocr::QrCode>,
     w: u32,
     h: u32,
     /// The capture as taken, kept only while `px` is a resampled copy.
@@ -449,6 +452,8 @@ impl Overlay {
             h: shot.h,
             scale: shot.scale.max(0.5),
             px: shot.px,
+            qr_pending: None,
+            qr_codes: Vec::new(),
             original: None,
             opts,
             captured_windows: local.clone(),
@@ -691,10 +696,67 @@ impl Overlay {
             }
         });
         let fade = self.fade_until.map(|_| frame);
-        flash.into_iter().chain(fade).min()
+        let scan = self
+            .qr_pending
+            .as_ref()
+            .map(|_| now + Duration::from_millis(32));
+        flash.into_iter().chain(fade).chain(scan).min()
+    }
+
+    /// Once per frozen capture, after the first frame is visible.
+    pub(crate) fn scan_qr(&mut self) {
+        if self.ui.kind != Kind::Snip || self.sel.is_some() || self.opts.scroll {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.qr_pending = Some(rx);
+        let (w, h) = (self.w as usize, self.h as usize);
+        let pixels = self.px.clone();
+        std::thread::spawn(move || {
+            let codes = crate::ocr::detect_qr(w, h, |x, y| {
+                let p = pixels[y * w + x];
+                (((p >> 16 & 255) * 77 + (p >> 8 & 255) * 150 + (p & 255) * 29) >> 8) as u8
+            });
+            let _ = tx.send(codes);
+        });
+    }
+
+    fn qr_targets(&self) -> impl Iterator<Item = (RectF, &str)> {
+        let visible = self.sel.is_none()
+            && self.ui.kind == Kind::Snip
+            && self.ui.mode == Mode::Rect
+            && self.patch.is_none();
+        let (w, h) = (self.w as f32, self.h as f32);
+        self.qr_codes
+            .iter()
+            .filter(move |_| visible)
+            .map(move |code| {
+                let r = code.bounds;
+                (
+                    RectF::new(r.x * w, r.y * h, r.w * w, r.h * h),
+                    code.text.as_str(),
+                )
+            })
+    }
+
+    fn qr_at(&self, p: Pt) -> Option<&str> {
+        self.qr_targets()
+            .find(|(r, _)| r.contains(p))
+            .map(|(_, text)| text)
     }
 
     pub fn tick(&mut self) {
+        if let Some(rx) = &self.qr_pending {
+            match rx.try_recv() {
+                Ok(codes) => {
+                    self.qr_pending = None;
+                    self.qr_codes = codes;
+                    self.dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.qr_pending = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some((_, t)) = &self.flash {
             let age = self.now().saturating_duration_since(*t);
             if age >= FLASH_TIME {
@@ -1551,6 +1613,10 @@ impl Overlay {
                 let rect = RectF::from_points(start, p).intersect(&self.bounds());
                 if rect.w >= 3.0 && rect.h >= 3.0 {
                     self.set_selection(rect, None);
+                } else if start.dist(p) < 3.0 {
+                    if let Some(text) = self.qr_at(start) {
+                        self.outcome = Some(Outcome::CopyQr(text.to_owned()));
+                    }
                 }
             }
             Drag::Lasso { mut pts } => {
@@ -2525,6 +2591,9 @@ impl Overlay {
             }
         }
         let Some(sel) = &self.sel else {
+            if self.qr_at(self.cursor).is_some() {
+                return CursorKind::Pointer;
+            }
             return match self.ui.mode {
                 Mode::Rect | Mode::Freeform => CursorKind::Crosshair,
                 Mode::Window | Mode::Fullscreen => CursorKind::Pointer,

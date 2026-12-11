@@ -2064,3 +2064,44 @@ fn markup_drawn_before_a_recording_goes_with_it() {
         Some(Outcome::Record(r)) if r == RectI::new(100, 100, 400, 300)
     ));
 }
+
+#[test]
+fn qr_corners_and_click_leave_drag_selection_available() {
+    let mut o = overlay(Mode::Rect);
+    o.px.fill(0xFFFF_FFFF);
+    let code = qrcode::QrCode::new(b"only this").unwrap();
+    for y in 0..code.width() {
+        for x in 0..code.width() {
+            if code[(x, y)] == qrcode::Color::Dark {
+                for row in 0..6 {
+                    let i = (300 + y * 6 + row) * W as usize + 400 + x * 6;
+                    o.px[i..i + 6].fill(0xFF00_0000);
+                }
+            }
+        }
+    }
+    let mut before = vec![0; (W * H) as usize];
+    o.render(&mut before, W, H);
+    o.scan_qr();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while o.qr_pending.is_some() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+        o.tick();
+    }
+    let mut after = before.clone();
+    o.render(&mut after, W, H);
+    for x in [395, 531] {
+        for y in [295, 431] {
+            assert!((y - 4..=y + 4).any(|row| (x - 4..=x + 4).any(|col| {
+                let i = row * W as usize + col;
+                before[i] != after[i]
+            })));
+        }
+    }
+    click(&mut o, (460., 360.));
+    assert!(matches!(o.take_outcome(),Some(Outcome::CopyQr(s)) if s=="only this"));
+    drag(&mut o, (460., 360.), (600., 500.));
+    assert!(o.has_selection());
+    assert!(o.take_outcome().is_none());
+}

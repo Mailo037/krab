@@ -233,7 +233,7 @@ impl Overlay {
             Item::Copy => "Copy".into(),
             Item::SaveAs => "Save as...".into(),
             Item::ExtractText => "Copy text / QR code".into(),
-            Item::Upload => "Upload and copy link".into(),
+            Item::Upload => "Upload to tmpfiles.org (3h)".into(),
             Item::OpenExternal => "Open in default app".into(),
             Item::StartRecording => "Start recording".into(),
             Item::Pin => "Pin to screen".into(),

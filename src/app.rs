@@ -704,6 +704,9 @@ impl App {
             win.window.request_redraw();
         }
         trace::mark("overlay on screen");
+        for win in &mut wins {
+            win.overlay.scan_qr();
+        }
         self.session = Some(Session { wins });
         self.session_deadline = self.launch.exit_after.map(|d| Instant::now() + d);
         self.after_input(el, focus);
@@ -761,6 +764,19 @@ impl App {
 
     fn handle_outcome(&mut self, el: &ActiveEventLoop, idx: usize, outcome: Outcome) {
         match outcome {
+            Outcome::CopyQr(text) => {
+                self.close_session();
+                match output::copy_text(&text) {
+                    Ok(()) => self.toast(el, "QR code copied".into(), String::new(), None, None),
+                    Err(e) => self.toast(
+                        el,
+                        "Could not copy QR code".into(),
+                        e.to_string(),
+                        None,
+                        None,
+                    ),
+                }
+            }
             Outcome::CopyText(text) => {
                 let _ = output::copy_text(&text);
             }

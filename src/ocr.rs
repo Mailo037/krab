@@ -37,45 +37,56 @@ fn luma(p: &[u8]) -> u8 {
     ((f(p[0]) * 299 + f(p[1]) * 587 + f(p[2]) * 114) / 1000) as u8
 }
 
-/// Decode every QR code in the image.
-pub fn read_qr_codes(img: &Image) -> Vec<String> {
-    let (w, h) = (img.w as usize, img.h as usize);
+#[derive(Debug)]
+pub(crate) struct QrCode {
+    pub text: String,
+    // Relative coordinates survive overlay surface resizes.
+    pub bounds: RectF,
+}
+
+pub(crate) fn detect_qr(w: usize, h: usize, gray: impl FnMut(usize, usize) -> u8) -> Vec<QrCode> {
     if w < 21 || h < 21 {
         return Vec::new();
     }
-    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| {
-        let i = (y * w + x) * 4;
-        luma(&img.rgba[i..i + 4])
-    });
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, gray);
     prepared
         .detect_grids()
         .into_iter()
-        .filter_map(|grid| grid.decode().ok().map(|(_, content)| content))
+        .filter_map(|grid| {
+            let (_, text) = grid.decode().ok()?;
+            let xs = grid.bounds.map(|p| p.x);
+            let ys = grid.bounds.map(|p| p.y);
+            let x = *xs.iter().min()? as f32;
+            let y = *ys.iter().min()? as f32;
+            let bounds = RectF::new(
+                x / w as f32,
+                y / h as f32,
+                (*xs.iter().max()? as f32 - x) / w as f32,
+                (*ys.iter().max()? as f32 - y) / h as f32,
+            );
+            Some(QrCode { text, bounds })
+        })
         .collect()
 }
 
-/// Recognized text followed by the payload of any QR codes.
-pub fn extract_text(img: &Image) -> Result<String, String> {
-    let codes = read_qr_codes(img);
-    let text = match recognize(img) {
-        Ok(lines) => lines_to_text(&lines),
-        Err(e) if codes.is_empty() => return Err(e),
-        Err(_) => String::new(),
-    };
-    Ok(merge(text.trim(), &codes))
+pub fn read_qr_codes(img: &Image) -> Vec<String> {
+    let w = img.w as usize;
+    detect_qr(w, img.h as usize, |x, y| {
+        let i = (y * w + x) * 4;
+        luma(&img.rgba[i..i + 4])
+    })
+    .into_iter()
+    .map(|code| code.text)
+    .collect()
 }
 
-fn merge(text: &str, codes: &[String]) -> String {
-    let mut out = text.to_string();
-    for code in codes {
-        if !out.contains(code.as_str()) {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(code);
-        }
+/// Preserve QR payloads verbatim. Only run OCR when no code decoded.
+pub fn extract_text(img: &Image) -> Result<String, String> {
+    let codes = read_qr_codes(img);
+    if !codes.is_empty() {
+        return Ok(codes.join("\n"));
     }
-    out
+    Ok(lines_to_text(&recognize(img)?).trim().to_owned())
 }
 
 /// OCR engines do much better on large glyphs; screen text is small.
@@ -215,16 +226,6 @@ mod tests {
         assert_eq!(lines[0][1].text, "Krab");
         assert_eq!(lines[0][1].rect, RectF::new(70.0, 10.0, 60.0, 20.0));
         assert_eq!(lines_to_text(&lines), "Hello Krab\nsecond");
-    }
-
-    #[test]
-    fn merge_appends_only_new_codes() {
-        assert_eq!(merge("hello", &[]), "hello");
-        assert_eq!(merge("", &["https://a.b".into()]), "https://a.b");
-        assert_eq!(
-            merge("see https://a.b", &["https://a.b".into(), "X".into()]),
-            "see https://a.b\nX"
-        );
     }
 
     #[test]
