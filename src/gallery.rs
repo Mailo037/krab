@@ -1,0 +1,238 @@
+//! What the "Captures" page shows: every snip and recording Krab made that
+//! still exists, newest first, with small preview pictures.
+
+use crate::config::Config;
+use crate::geom::RectI;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+/// More than this are not listed.
+const MAX: usize = 2000;
+/// Previews are made to fit this many pixels, the big ones twice as many.
+pub const THUMB: (u32, u32) = (480, 300);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub path: PathBuf,
+    /// Seconds since the Unix epoch.
+    pub time: i64,
+    /// 0 x 0 when not known (recordings).
+    pub w: u32,
+    pub h: u32,
+    /// A recording: it can be played, not edited.
+    pub video: bool,
+    /// Where everything that was on screen is kept, if it is (see `full`).
+    pub full: Option<PathBuf>,
+}
+
+/// A small `0xAARRGGBB` picture, premultiplied.
+pub struct Thumb {
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<u32>,
+}
+
+/// Which preview: a picture, or part of one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ThumbKey {
+    pub path: PathBuf,
+    pub crop: Option<RectI>,
+    pub big: bool,
+}
+
+/// Everything there is to list. Reads the disk, so not for the UI thread.
+pub fn list(cfg: &Config) -> Vec<Item> {
+    list_in(&cfg.save_dir(), &crate::history::dir())
+}
+
+fn list_in(saved: &Path, history: &Path) -> Vec<Item> {
+    let full = crate::full::index(&history.join("full"));
+    let mut seen = HashSet::new();
+    let mut items: Vec<Item> = crate::history::list_in(history)
+        .into_iter()
+        .filter(|e| seen.insert(e.path.clone()))
+        .map(|e| Item {
+            full: full.get(&e.path).cloned(),
+            path: e.path,
+            time: e.time,
+            w: e.w,
+            h: e.h,
+            video: false,
+        })
+        .collect();
+    for e in std::fs::read_dir(saved).into_iter().flatten().flatten() {
+        let path = e.path();
+        // The folder may hold other programs' pictures too.
+        if !e.file_name().to_string_lossy().starts_with("Krab_") || !seen.insert(path.clone()) {
+            continue;
+        }
+        let video = match extension(&path).as_str() {
+            "png" | "jpg" | "jpeg" | "bmp" => false,
+            // Snips saved as GIF are remembered; this one is a recording.
+            "gif" | "mp4" => true,
+            _ => continue,
+        };
+        let time = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
+        items.push(Item {
+            full: full.get(&path).cloned(),
+            path,
+            time,
+            w: 0,
+            h: 0,
+            video,
+        });
+    }
+    items.sort_by_key(|i| std::cmp::Reverse(i.time));
+    items.truncate(MAX);
+    for i in items.iter_mut().filter(|i| i.w == 0 && !i.video) {
+        // Only the header is read.
+        (i.w, i.h) = image::image_dimensions(&i.path).unwrap_or_default();
+    }
+    items
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+impl Item {
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// "1280 x 720", or the kind of recording.
+    pub fn details(&self) -> String {
+        if self.w > 0 {
+            format!("{} \u{00D7} {}", self.w, self.h)
+        } else if self.video {
+            format!("{} recording", extension(&self.path).to_uppercase())
+        } else {
+            String::new()
+        }
+    }
+
+    /// The preview to show; MP4s have none.
+    pub fn thumb(&self) -> Option<ThumbKey> {
+        (extension(&self.path) != "mp4").then(|| ThumbKey {
+            path: self.path.clone(),
+            crop: None,
+            big: false,
+        })
+    }
+}
+
+/// "Today 14:35", "Yesterday 09:12", "14 Nov 14:35" or "14 Nov 2025".
+pub fn when(time: i64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_opt(time, 0).single() {
+        Some(t) => when_from(t.naive_local(), chrono::Local::now().naive_local()),
+        None => String::new(),
+    }
+}
+
+fn when_from(t: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
+    use chrono::Datelike;
+    match (now.date() - t.date()).num_days() {
+        0 => t.format("Today %H:%M"),
+        1 => t.format("Yesterday %H:%M"),
+        _ if t.year() == now.year() => t.format("%-d %b %H:%M"),
+        _ => t.format("%-d %b %Y"),
+    }
+    .to_string()
+}
+
+/// Make a preview. Decodes the whole picture, so not for the UI thread.
+pub fn thumb(key: &ThumbKey) -> Option<Thumb> {
+    let mut img = image::open(&key.path).ok()?.into_rgba8();
+    if let Some(r) = key.crop {
+        let r = r.intersect(&RectI::new(0, 0, img.width() as i32, img.height() as i32));
+        if r.is_empty() {
+            return None;
+        }
+        img = image::imageops::crop_imm(&img, r.x as u32, r.y as u32, r.w as u32, r.h as u32)
+            .to_image();
+    }
+    let times = if key.big { 2.0 } else { 1.0 };
+    let k = (THUMB.0 as f32 * times / img.width() as f32)
+        .min(THUMB.1 as f32 * times / img.height() as f32)
+        .min(1.0);
+    if k < 1.0 {
+        let size = |v: u32| ((v as f32 * k).round() as u32).max(1);
+        img = image::imageops::thumbnail(&img, size(img.width()), size(img.height()));
+    }
+    let px = img
+        .chunks_exact(4)
+        .map(|c| {
+            let a = c[3] as u32;
+            let m = |v: u8| (v as u32 * a + 127) / 255;
+            a << 24 | m(c[0]) << 16 | m(c[1]) << 8 | m(c[2])
+        })
+        .collect();
+    Some(Thumb {
+        w: img.width(),
+        h: img.height(),
+        px,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::Image;
+
+    #[test]
+    fn lists_saved_and_remembered_captures_once() {
+        let dir = std::env::temp_dir().join(format!("krab-gallery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (saved, history) = (dir.join("saved"), dir.join("history"));
+        let img = |w, h| Image {
+            w,
+            h,
+            rgba: vec![200; (w * h * 4) as usize],
+        };
+        let snip = saved.join("Krab_1.png");
+        img(8, 4).save(&snip, 100).unwrap();
+        crate::history::add_in(&history, &img(8, 4), Some(&snip)).unwrap();
+        crate::history::add_in(&history, &img(5, 5), None).unwrap();
+        img(6, 3).save(&saved.join("Krab_2.jpg"), 90).unwrap();
+        img(6, 3).save(&saved.join("Holiday.png"), 90).unwrap();
+        std::fs::write(saved.join("Krab_3.mp4"), "video").unwrap();
+        std::fs::write(saved.join("Krab_4.txt"), "text").unwrap();
+
+        let items = list_in(&saved, &history);
+        assert_eq!(items.len(), 4);
+        let find = |n: &str| items.iter().find(|i| i.name() == n).unwrap();
+        assert_eq!(find("Krab_1.png").details(), "8 \u{00D7} 4");
+        assert_eq!(find("Krab_2.jpg").details(), "6 \u{00D7} 3");
+        assert_eq!(find("Krab_3.mp4").details(), "MP4 recording");
+        assert!(find("Krab_3.mp4").thumb().is_none());
+        let t = thumb(&ThumbKey {
+            path: snip,
+            crop: Some(RectI::new(6, 0, 9, 9)),
+            big: false,
+        })
+        .unwrap();
+        assert_eq!((t.w, t.h), (2, 4));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dates_are_short() {
+        let at = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
+        let now = at("2026-12-19 12:00");
+        assert_eq!(when_from(at("2026-12-19 09:05"), now), "Today 09:05");
+        assert_eq!(when_from(at("2026-12-18 23:59"), now), "Yesterday 23:59");
+        assert_eq!(when_from(at("2026-11-04 08:00"), now), "4 Nov 08:00");
+        assert_eq!(when_from(at("2025-11-04 08:00"), now), "4 Nov 2025");
+    }
+}

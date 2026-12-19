@@ -11,6 +11,10 @@ pub enum Item {
     Copy,
     SaveAs,
     ExtractText,
+    TranslateText,
+    TranslateLanguage,
+    TranslateTo(&'static str, &'static str),
+    GoogleLens,
     Upload,
     OpenExternal,
     StartRecording,
@@ -27,6 +31,8 @@ pub enum Item {
     Cancel,
     /// Wait this many seconds before snipping (the delay button's choices).
     Delay(u32),
+    /// Sound to include in an MP4 recording.
+    RecordAudio(crate::audio::Source),
     /// The markup object that was right-clicked.
     DeleteMarkup,
     DuplicateMarkup,
@@ -54,6 +60,8 @@ pub(super) struct Menu {
     pub anchor: Option<RectF>,
     /// Counts the menus opened, so a menu that replaces another fades in too.
     pub serial: u64,
+    pub searchable: bool,
+    pub search: String,
 }
 
 impl Menu {
@@ -61,11 +69,35 @@ impl Menu {
     pub fn is_delay(&self) -> bool {
         self.items.iter().any(|i| matches!(i, Some(Item::Delay(_))))
     }
+
+    /// The choices of the recording sound button.
+    pub fn is_record_audio(&self) -> bool {
+        self.items
+            .iter()
+            .any(|i| matches!(i, Some(Item::RecordAudio(_))))
+    }
 }
 
-const ITEM_H: f32 = 30.0;
+pub(super) const ITEM_H: f32 = 30.0;
 const SEP_H: f32 = 9.0;
-const PAD: f32 = 5.0;
+pub(super) const PAD: f32 = 5.0;
+/// How many languages the list shows at once; typing narrows it down.
+const LANGUAGES_SHOWN: usize = 12;
+
+/// The languages matching `query`, the chosen one first.
+pub(super) fn language_items(query: &str, current: &str) -> Vec<Option<Item>> {
+    let q = query.trim().to_lowercase();
+    let mut found: Vec<(&str, &str)> = crate::ocr::LANGUAGES
+        .into_iter()
+        .filter(|(code, name)| code.to_lowercase().contains(&q) || name.to_lowercase().contains(&q))
+        .collect();
+    found.sort_by_key(|(code, _)| *code != current);
+    found
+        .into_iter()
+        .take(LANGUAGES_SHOWN)
+        .map(|(code, name)| Some(Item::TranslateTo(code, name)))
+        .collect()
+}
 
 impl Overlay {
     /// Right click: open the menu for whatever is under the pointer.
@@ -113,6 +145,9 @@ impl Overlay {
                     Some(Item::SaveAs),
                     Some(Item::Pin),
                     Some(Item::ExtractText),
+                    Some(Item::TranslateText),
+                    Some(Item::TranslateLanguage),
+                    Some(Item::GoogleLens),
                     Some(Item::Upload),
                     Some(Item::Redact),
                     Some(Item::OpenExternal),
@@ -151,6 +186,8 @@ impl Overlay {
             window,
             anchor: None,
             serial: 0,
+            searchable: false,
+            search: String::new(),
         });
     }
 
@@ -165,6 +202,9 @@ impl Overlay {
                 Some(Item::OpenExternal),
                 None,
                 Some(Item::ExtractText),
+                Some(Item::TranslateText),
+                Some(Item::TranslateLanguage),
+                Some(Item::GoogleLens),
                 Some(Item::Upload),
                 Some(Item::Redact),
                 Some(Item::Frame),
@@ -184,7 +224,17 @@ impl Overlay {
         self.show_menu(Self::button_menu(anchor, items));
     }
 
-    fn button_menu(anchor: RectF, items: Vec<Option<Item>>) -> Menu {
+    /// The sound sources to choose from, opened off the sound button at `anchor`.
+    pub(super) fn open_audio_menu(&mut self, anchor: RectF) {
+        use crate::audio::Source;
+        let items = [Source::Off, Source::System, Source::Mic, Source::Both]
+            .into_iter()
+            .map(|s| Some(Item::RecordAudio(s)))
+            .collect();
+        self.show_menu(Self::button_menu(anchor, items));
+    }
+
+    pub(super) fn button_menu(anchor: RectF, items: Vec<Option<Item>>) -> Menu {
         Menu {
             at: Pt::new(anchor.x, anchor.bottom()),
             items,
@@ -193,10 +243,12 @@ impl Overlay {
             window: None,
             anchor: Some(anchor),
             serial: 0,
+            searchable: false,
+            search: String::new(),
         }
     }
 
-    fn show_menu(&mut self, mut menu: Menu) {
+    pub(super) fn show_menu(&mut self, mut menu: Menu) {
         self.menu_serial += 1;
         menu.serial = self.menu_serial;
         self.menu = Some(menu);
@@ -207,6 +259,10 @@ impl Overlay {
     /// Right click: the delay button offers its choices, anywhere else the
     /// menu for what is under the pointer opens.
     pub(super) fn context_click(&mut self) {
+        // The list of windows has no menu: what lies behind it is not meant.
+        if self.menu.is_none() && self.bars().over_apps(self.mouse) {
+            return;
+        }
         let slot = self
             .bars()
             .iter()
@@ -223,6 +279,14 @@ impl Overlay {
                     self.open_delay_menu(r);
                 }
             }
+            Some((super::Btn::RecordAudio, r)) => {
+                if self.menu.as_ref().is_some_and(|m| m.is_record_audio()) {
+                    self.menu = None;
+                    self.dirty = true;
+                } else {
+                    self.open_audio_menu(r);
+                }
+            }
             _ => self.open_menu(),
         }
     }
@@ -233,6 +297,13 @@ impl Overlay {
             Item::Copy => "Copy".into(),
             Item::SaveAs => "Save as...".into(),
             Item::ExtractText => "Copy text / QR code".into(),
+            Item::TranslateText => {
+                let name = crate::ocr::language_name(&self.opts.translate_language);
+                format!("Translate to {name}")
+            }
+            Item::TranslateLanguage => "Translate to...".into(),
+            Item::TranslateTo(_, name) => name.into(),
+            Item::GoogleLens => "Open image in Google Lens".into(),
             Item::Upload => "Upload to tmpfiles.org (3h)".into(),
             Item::OpenExternal => "Open in default app".into(),
             Item::StartRecording => "Start recording".into(),
@@ -253,6 +324,10 @@ impl Overlay {
             Item::Cancel => "Close".into(),
             Item::Delay(1) => "1 second".into(),
             Item::Delay(n) => format!("{n} seconds"),
+            Item::RecordAudio(crate::audio::Source::Off) => "No sound".into(),
+            Item::RecordAudio(crate::audio::Source::System) => "Computer sound".into(),
+            Item::RecordAudio(crate::audio::Source::Mic) => "Microphone".into(),
+            Item::RecordAudio(crate::audio::Source::Both) => "Computer & Mic".into(),
             Item::DeleteMarkup => "Delete".into(),
             Item::DuplicateMarkup => "Duplicate".into(),
             Item::RecolorMarkup => "Use the selected colour".into(),
@@ -269,16 +344,24 @@ impl Overlay {
     fn entry_icon(&self, item: Item) -> Option<Icon> {
         match item {
             Item::Delay(n) => (n == self.ui.delay).then_some(Icon::Check),
+            Item::RecordAudio(src) => (src == self.opts.record_audio).then_some(Icon::Check),
+            Item::TranslateTo(code, _) => {
+                (self.opts.translate_language == code).then_some(Icon::Check)
+            }
             _ => Some(Self::icon(item)),
         }
     }
 
     fn icon(item: Item) -> Icon {
         match item {
-            Item::Delay(_) => Icon::Check,
+            Item::Delay(_) | Item::RecordAudio(_) => Icon::Check,
             Item::Copy => Icon::Copy,
             Item::SaveAs => Icon::Save,
             Item::ExtractText => Icon::TextScan,
+            Item::TranslateText => Icon::TextScan,
+            Item::TranslateLanguage => Icon::TextScan,
+            Item::TranslateTo(_, _) => Icon::TextScan,
+            Item::GoogleLens => Icon::External,
             Item::Upload => Icon::Upload,
             Item::OpenExternal => Icon::External,
             Item::StartRecording => Icon::Video,
@@ -368,6 +451,7 @@ impl Overlay {
         }
         width = width.max(if menu.is_delay() { 150.0 } else { 200.0 } * s);
         let height: f32 = 2.0 * PAD * s
+            + (if menu.searchable { 38.0 } else { 0.0 }) * s
             + menu
                 .items
                 .iter()
@@ -394,7 +478,7 @@ impl Overlay {
         let y = y.clamp(margin, (b.bottom() - height - margin).max(margin));
         let frame = RectF::new(x.round(), y.round(), width, height);
         let mut rows = Vec::with_capacity(menu.items.len());
-        let mut ry = frame.y + PAD * s;
+        let mut ry = frame.y + PAD * s + if menu.searchable { 38.0 * s } else { 0.0 };
         for item in &menu.items {
             if item.is_some() {
                 rows.push(Some(RectF::new(
@@ -434,6 +518,20 @@ impl Overlay {
             Item::Copy => self.finish(Finish::Copy),
             Item::SaveAs => self.finish(Finish::SaveAs),
             Item::ExtractText => self.finish(Finish::ExtractText),
+            Item::TranslateText => self.translate(self.opts.translate_language.clone()),
+            Item::TranslateLanguage => {
+                let mut submenu = Self::button_menu(
+                    RectF::new(menu.at.x, menu.at.y, 0.0, 0.0),
+                    language_items("", &self.opts.translate_language),
+                );
+                submenu.searchable = true;
+                self.show_menu(submenu)
+            }
+            Item::TranslateTo(code, _) => {
+                self.opts.translate_language = code.into();
+                self.translate(code)
+            }
+            Item::GoogleLens => self.finish(Finish::GoogleLens),
             Item::Upload => self.finish(Finish::Upload),
             Item::OpenExternal => self.finish(Finish::OpenExternal),
             Item::StartRecording => self.confirm(),
@@ -457,8 +555,9 @@ impl Overlay {
             Item::SnipScreen => self.select_all(),
             Item::Undo => self.undo(),
             Item::StartOver => self.clear_selection(),
-            Item::Cancel => self.outcome = Some(Outcome::Cancel),
+            Item::Cancel => self.request_close(),
             Item::Delay(n) => self.ui.delay = n,
+            Item::RecordAudio(src) => self.opts.record_audio = src,
             Item::DeleteMarkup => self.delete_markup(),
             Item::DuplicateMarkup => self.duplicate_markup(),
             Item::RecolorMarkup => self.restyle_markup(true),
@@ -478,12 +577,39 @@ impl Overlay {
         let face = text::ui();
         let em = 12.5 * s;
         let key_em = 11.0 * s;
-        c.panel(frame, 10.0 * s, s);
+        c.panel(frame, 16.0 * s, s);
+        if menu.searchable {
+            let search = RectF::new(
+                frame.x + 10.0 * s,
+                frame.y + 8.0 * s,
+                frame.w - 20.0 * s,
+                28.0 * s,
+            );
+            c.fill_rrect(search, search.h / 2.0, Color::rgba(255, 255, 255, 18));
+            let label = if menu.search.is_empty() {
+                "Search languages..."
+            } else {
+                &menu.search
+            };
+            face.draw(
+                c,
+                label,
+                search.x + 10.0 * s,
+                face.baseline_for_center(search.y + search.h / 2.0, em),
+                em,
+                if menu.search.is_empty() {
+                    theme::TEXT_DIM
+                } else {
+                    theme::TEXT
+                },
+            );
+        }
         for (i, (item, row)) in menu.items.iter().zip(&rows).enumerate() {
             let (Some(item), Some(r)) = (item, row) else {
                 // Separator.
                 let y = frame.y
                     + PAD * s
+                    + if menu.searchable { 38.0 * s } else { 0.0 }
                     + menu.items[..i]
                         .iter()
                         .map(|it| if it.is_some() { ITEM_H } else { SEP_H })
@@ -502,7 +628,7 @@ impl Overlay {
                 continue;
             };
             if menu.hover == Some(i) {
-                c.fill_rrect(*r, 7.0 * s, theme::HOVER);
+                c.fill_rrect(*r, 11.0 * s, theme::HOVER);
             }
             let cy = r.y + r.h / 2.0;
             let icon_c = Pt::new(r.x + 16.0 * s, cy);

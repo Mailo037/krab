@@ -215,6 +215,114 @@ impl WavWriter {
     }
 }
 
+/// Target sample rate for Media Foundation AAC encoding.
+pub const MIX_RATE: u32 = 48_000;
+
+/// Read `tracks` (WAV files produced by [`WavWriter`]), resample to 48 kHz
+/// stereo, and mix them into interleaved signed 16-bit PCM samples.
+pub fn mix_wav_tracks_to_pcm16_48k(tracks: &[Track]) -> Result<Vec<i16>, String> {
+    let mut mixed: Vec<(f32, f32)> = Vec::new();
+    for track in tracks {
+        let frames = read_wav_stereo_f32_48k(&track.path)?;
+        if frames.len() > mixed.len() {
+            mixed.resize(frames.len(), (0.0, 0.0));
+        }
+        for (dst, (l, r)) in mixed.iter_mut().zip(frames) {
+            dst.0 += l;
+            dst.1 += r;
+        }
+    }
+    let mut out = Vec::with_capacity(mixed.len() * 2);
+    for (l, r) in mixed {
+        out.push((l.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        out.push((r.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+    }
+    Ok(out)
+}
+
+fn read_wav_stereo_f32_48k(path: &Path) -> Result<Vec<(f32, f32)>, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("invalid WAV header".into());
+    }
+    let mut pos = 12usize;
+    let mut fmt: Option<(u16, u16, u32, u16)> = None;
+    let mut data: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(size).min(bytes.len());
+        let body = &bytes[body_start..body_end];
+        if id == b"fmt " && body.len() >= 16 {
+            let mut tag = u16::from_le_bytes([body[0], body[1]]);
+            let channels = u16::from_le_bytes([body[2], body[3]]);
+            let rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            let bits = u16::from_le_bytes([body[14], body[15]]);
+            if tag == 0xFFFE && body.len() >= 26 {
+                tag = u16::from_le_bytes([body[24], body[25]]);
+            }
+            fmt = Some((tag, channels, rate, bits));
+        } else if id == b"data" {
+            data = Some(body);
+        }
+        // Chunks are padded to even byte offsets.
+        pos = body_start.saturating_add(size + (size & 1));
+    }
+    let (tag, channels, rate, bits) = fmt.ok_or("missing WAV fmt chunk")?;
+    let data = data.ok_or("missing WAV data chunk")?;
+    if channels == 0 || rate == 0 || bits == 0 {
+        return Err("invalid WAV format".into());
+    }
+    let sample_bytes = (bits / 8) as usize;
+    let frame_bytes = channels as usize * sample_bytes;
+    if frame_bytes == 0 {
+        return Err("invalid WAV frame size".into());
+    }
+    let read_sample = |s: &[u8]| -> Option<f32> {
+        match (tag, bits) {
+            (1, 16) => Some(i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0),
+            (1, 24) => {
+                let sign = if s[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+                let v = i32::from_le_bytes([s[0], s[1], s[2], sign]);
+                Some(v as f32 / 8_388_608.0)
+            }
+            (1, 32) => Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0),
+            (3, 32) => Some(f32::from_le_bytes([s[0], s[1], s[2], s[3]])),
+            _ => None,
+        }
+    };
+    let n_frames = data.len() / frame_bytes;
+    let mut src = Vec::with_capacity(n_frames);
+    for frame in data.chunks_exact(frame_bytes) {
+        let l = read_sample(&frame[0..sample_bytes])
+            .ok_or_else(|| format!("unsupported WAV sample format {tag}/{bits}"))?;
+        let r = if channels == 1 {
+            l
+        } else {
+            read_sample(&frame[sample_bytes..2 * sample_bytes]).unwrap_or(l)
+        };
+        src.push((l, r));
+    }
+    if rate == MIX_RATE || src.is_empty() {
+        return Ok(src);
+    }
+    // Linear resample to MIX_RATE.
+    let out_len = ((src.len() as u64 * MIX_RATE as u64) / rate as u64).max(1) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    let ratio = rate as f64 / MIX_RATE as f64;
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = (pos as usize).min(src.len() - 1);
+        let next = (idx + 1).min(src.len() - 1);
+        let frac = (pos - idx as f64) as f32;
+        let l = src[idx].0 + (src[next].0 - src[idx].0) * frac;
+        let r = src[idx].1 + (src[next].1 - src[idx].1) * frac;
+        out.push((l, r));
+    }
+    Ok(out)
+}
+
 #[cfg(windows)]
 mod backend {
     //! WASAPI in shared mode: loopback on the default output for system
@@ -499,6 +607,43 @@ mod tests {
         assert_eq!(&b[36..40], b"data");
         assert_eq!(u32::from_le_bytes(b[40..44].try_into().unwrap()), 1920);
         assert_eq!(b.len(), 44 + 1920);
+    }
+
+    #[test]
+    fn mixes_pcm16_and_float32_wav_tracks_to_48k_stereo() {
+        let dir = std::env::temp_dir();
+        let p1 = dir.join(format!("krab-mix-1-{}.wav", std::process::id()));
+        let p2 = dir.join(format!("krab-mix-2-{}.wav", std::process::id()));
+        // Track 1: 48 kHz stereo float32 with +0.25 on both channels.
+        let mut w1 = WavWriter::create(&p1, 3, 2, 48_000, 32).unwrap();
+        for _ in 0..480 {
+            w1.write(&0.25f32.to_le_bytes()).unwrap();
+            w1.write(&0.25f32.to_le_bytes()).unwrap();
+        }
+        w1.finish().unwrap();
+        // Track 2: 24 kHz mono PCM16 with +0.5 (16384), resampled 2x to 48 kHz.
+        let mut w2 = WavWriter::create(&p2, 1, 1, 24_000, 16).unwrap();
+        for _ in 0..240 {
+            w2.write(&16384i16.to_le_bytes()).unwrap();
+        }
+        w2.finish().unwrap();
+        let tracks = [
+            Track {
+                path: p1.clone(),
+                cuts: Vec::new(),
+            },
+            Track {
+                path: p2.clone(),
+                cuts: Vec::new(),
+            },
+        ];
+        let pcm = mix_wav_tracks_to_pcm16_48k(&tracks).unwrap();
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+        assert_eq!(pcm.len(), 480 * 2);
+        // 0.25 + 0.5 = 0.75 -> ~24575
+        assert!((pcm[10] as i32 - 24575).abs() <= 4, "got {}", pcm[10]);
+        assert_eq!(pcm[10], pcm[11]);
     }
 }
 

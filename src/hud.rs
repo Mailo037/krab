@@ -88,11 +88,11 @@ impl ToastPos {
 /// How big notifications are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastSize {
-    /// One line with an icon, no picture.
+    /// A small pill without a picture.
     Small,
-    /// A small picture of the snip next to the text.
+    /// A small picture of the snip with the text on it.
     Medium,
-    /// A big picture of the snip with the text below it.
+    /// A big picture of the snip with the text on it.
     Large,
 }
 
@@ -116,8 +116,8 @@ impl ToastSize {
     /// Largest picture kept for a toast of this size.
     pub fn thumb_size(self) -> (u32, u32) {
         match self {
-            ToastSize::Large => (760, 420),
-            _ => (320, 220),
+            ToastSize::Large => (800, 600),
+            _ => (600, 450),
         }
     }
 }
@@ -161,20 +161,35 @@ impl Tone {
 /// How long a toast stays when the pointer is not on it.
 pub const TOAST_TIME: Duration = Duration::from_millis(4000);
 
+/// The round and pill buttons, and how they look under the pointer.
+const BUTTON: Color = Color::rgb(0x2C, 0x2D, 0x33);
+const BUTTON_OVER: Color = Color::rgb(0x50, 0x52, 0x5C);
+
+/// Height of the countdown, recording and scrolling pills, and where their
+/// text starts (logical pixels).
+const PILL_H: f32 = 56.0;
+const PILL_TEXT_X: f32 = 58.0;
+
 /// Where the parts of a toast go (device pixels).
 struct ToastLayout {
     w: f32,
     h: f32,
-    /// The picture of the snip, if it is shown.
-    thumb: Option<RectF>,
-    /// The round icon: centre and radius.
-    badge: (Pt, f32),
+    /// The picture of the snip is the whole card; without it the toast is a
+    /// pill.
+    picture: bool,
+    /// The ring that shows the time left: centre and radius.
+    ring: (Pt, f32),
     text_x: f32,
+    /// Where the text has to end.
+    text_right: f32,
     title_em: f32,
     detail_em: f32,
     /// Vertical centre of the text block.
     text_cy: f32,
     close: RectF,
+    /// Buttons for the saved file, if there is one and room for them.
+    edit: Option<RectF>,
+    folder: Option<RectF>,
 }
 
 pub enum Hud {
@@ -187,13 +202,18 @@ pub enum Hud {
         action: Option<PathBuf>,
         tone: Tone,
         size: ToastSize,
-        /// How much of its time is left, 1 to 0 (the bar along the bottom).
+        /// It is at the top of the screen: the text is at the top of the
+        /// picture then and the buttons below it.
+        top: bool,
+        /// How much of its time is left, 1 to 0 (the ring).
         left: f32,
         /// Pointer position (device pixels) while it is over the toast.
         pointer: Option<Pt>,
     },
     Countdown {
         deadline: Instant,
+        /// The whole delay (the ring shows how much of it is left).
+        total: Duration,
     },
     Recording {
         control: Arc<Control>,
@@ -223,6 +243,10 @@ pub enum HudHit {
     Stop,
     /// The close button of a toast.
     Close,
+    /// Edit the saved file of a toast.
+    Edit,
+    /// Show the saved file of a toast in its folder.
+    Folder,
     Other,
 }
 
@@ -241,9 +265,18 @@ impl Hud {
             thumb,
             action,
             size,
+            top: false,
             left: 1.0,
             pointer: None,
         }
+    }
+
+    /// Lay a toast out for the top of the screen, or for the bottom.
+    pub fn at_top(mut self, on: bool) -> Hud {
+        if let Hud::Toast { top, .. } = &mut self {
+            *top = on;
+        }
+        self
     }
 
     /// Remember where the pointer is over the HUD (device pixels).
@@ -257,109 +290,104 @@ impl Hud {
         title: &str,
         detail: &str,
         thumb: Option<&Image>,
+        has_file: bool,
         size: ToastSize,
+        top: bool,
         s: f32,
     ) -> ToastLayout {
-        let face = text::ui();
-        let text_w = |title_em: f32, detail_em: f32| {
-            face.measure(title, title_em)
-                .max(face.measure(detail, detail_em))
-        };
         // Built in logical pixels, scaled at the end.
         let mut l = match (size, thumb) {
-            (ToastSize::Small, _) => {
-                let (te, de) = (12.5, 11.0);
-                let text_x = 48.0;
-                ToastLayout {
-                    w: (text_x + text_w(te, de) + 40.0).clamp(240.0, 380.0),
-                    h: 54.0,
-                    thumb: None,
-                    badge: (Pt::new(26.0, 27.0), 13.0),
-                    text_x,
-                    title_em: te,
-                    detail_em: de,
-                    text_cy: 27.0,
-                    close: RectF::default(),
-                }
-            }
-            (ToastSize::Medium, Some(_)) => {
-                let (te, de) = (13.5, 11.5);
-                let thumb = RectF::new(12.0, 12.0, 96.0, 60.0);
-                let text_x = thumb.right() + 16.0;
-                ToastLayout {
-                    w: (text_x + text_w(te, de) + 44.0).clamp(320.0, 480.0),
-                    h: 84.0,
-                    thumb: Some(thumb),
-                    badge: (Pt::new(thumb.right() - 2.0, thumb.bottom() - 2.0), 9.0),
-                    text_x,
-                    title_em: te,
-                    detail_em: de,
-                    text_cy: 42.0,
-                    close: RectF::default(),
-                }
-            }
-            (ToastSize::Medium, None) => {
-                let (te, de) = (13.5, 11.5);
-                let text_x = 64.0;
-                ToastLayout {
-                    w: (text_x + text_w(te, de) + 44.0).clamp(300.0, 460.0),
-                    h: 72.0,
-                    thumb: None,
-                    badge: (Pt::new(34.0, 36.0), 18.0),
-                    text_x,
-                    title_em: te,
-                    detail_em: de,
-                    text_cy: 36.0,
-                    close: RectF::default(),
-                }
-            }
-            (ToastSize::Large, Some(img)) => {
-                let (te, de) = (14.5, 12.0);
-                let w = 400.0;
-                let pw = w - 24.0;
-                let ph = (pw * img.h as f32 / img.w.max(1) as f32).clamp(110.0, 220.0);
-                let thumb = RectF::new(12.0, 12.0, pw, ph);
-                let row = thumb.bottom() + 34.0;
+            (ToastSize::Medium | ToastSize::Large, Some(img)) => {
+                let large = size == ToastSize::Large;
+                let w = if large { 400.0 } else { 300.0 };
+                let full = w * img.h as f32 / img.w.max(1) as f32;
+                let h = if large {
+                    full.clamp(220.0, 280.0)
+                } else {
+                    full.clamp(160.0, 200.0)
+                };
+                let (cy, button_y) = if top {
+                    (32.0, h - 44.0)
+                } else {
+                    (h - 32.0, 12.0)
+                };
+                let button = |right: f32, w: f32| RectF::new(right - w, button_y, w, 32.0);
+                let close = button(w - 12.0, 32.0);
+                let folder = button(close.x - 8.0, 88.0);
+                let edit = button(folder.x - 8.0, 74.0);
                 ToastLayout {
                     w,
-                    h: thumb.bottom() + 68.0,
-                    thumb: Some(thumb),
-                    badge: (Pt::new(29.0, row), 15.0),
-                    text_x: 56.0,
-                    title_em: te,
-                    detail_em: de,
-                    text_cy: row,
-                    close: RectF::default(),
+                    h,
+                    picture: true,
+                    ring: (Pt::new(32.0, cy), 18.0),
+                    text_x: 62.0,
+                    text_right: w - 14.0,
+                    title_em: 14.0,
+                    detail_em: 12.0,
+                    text_cy: cy,
+                    close,
+                    edit: has_file.then_some(edit),
+                    folder: has_file.then_some(folder),
                 }
             }
-            (ToastSize::Large, None) => {
-                let (te, de) = (15.5, 12.5);
-                let text_x = 80.0;
+            _ => {
+                let (h, r, title_em, detail_em) = match size {
+                    ToastSize::Small => (48.0, 15.0, 13.0, 11.0),
+                    ToastSize::Medium => (56.0, 18.0, 14.0, 12.0),
+                    ToastSize::Large => (68.0, 22.0, 15.5, 13.0),
+                };
+                let face = text::ui();
+                let cy = h / 2.0;
+                let text_x = cy + r + 12.0;
+                let text_w = face
+                    .measure(title, title_em)
+                    .max(face.measure(detail, detail_em))
+                    .ceil();
+                let w = (text_x + text_w + cy - 4.0).min(460.0);
                 ToastLayout {
-                    w: (text_x + text_w(te, de) + 48.0).clamp(360.0, 520.0),
-                    h: 96.0,
-                    thumb: None,
-                    badge: (Pt::new(42.0, 48.0), 24.0),
+                    w,
+                    h,
+                    picture: false,
+                    ring: (Pt::new(cy, cy), r),
                     text_x,
-                    title_em: te,
-                    detail_em: de,
-                    text_cy: 48.0,
-                    close: RectF::default(),
+                    text_right: w - cy + 5.0,
+                    title_em,
+                    detail_em,
+                    text_cy: cy,
+                    // The ring turns into the close button.
+                    close: RectF::new(cy - r, cy - r, 2.0 * r, 2.0 * r),
+                    edit: None,
+                    folder: None,
                 }
             }
         };
-        l.close = RectF::new(l.w - 32.0, 8.0, 24.0, 24.0);
         let k = |r: RectF| RectF::new(r.x * s, r.y * s, r.w * s, r.h * s);
-        ToastLayout {
-            w: l.w * s,
-            h: l.h * s,
-            thumb: l.thumb.map(k),
-            badge: (Pt::new(l.badge.0.x * s, l.badge.0.y * s), l.badge.1 * s),
-            text_x: l.text_x * s,
-            title_em: l.title_em * s,
-            detail_em: l.detail_em * s,
-            text_cy: l.text_cy * s,
-            close: k(l.close),
+        l.w *= s;
+        l.h *= s;
+        l.ring = (Pt::new(l.ring.0.x * s, l.ring.0.y * s), l.ring.1 * s);
+        l.text_x *= s;
+        l.text_right *= s;
+        l.title_em *= s;
+        l.detail_em *= s;
+        l.text_cy *= s;
+        l.close = k(l.close);
+        l.edit = l.edit.map(k);
+        l.folder = l.folder.map(k);
+        l
+    }
+
+    /// Corner radius in logical pixels. [`render`](Self::render) fills the
+    /// whole rectangle; whoever shows it cuts the corners.
+    pub fn radius(&self) -> f32 {
+        match self {
+            Hud::Toast { thumb, size, .. } => {
+                if thumb.is_some() && *size != ToastSize::Small {
+                    16.0
+                } else {
+                    self.size().1 / 2.0
+                }
+            }
+            _ => self.size().1 / 2.0,
         }
     }
 
@@ -370,24 +398,36 @@ impl Hud {
                 title,
                 detail,
                 thumb,
+                action,
                 size,
+                top,
                 ..
             } => {
-                let l = Self::toast_layout(title, detail, thumb.as_ref(), *size, 1.0);
+                let l = Self::toast_layout(
+                    title,
+                    detail,
+                    thumb.as_ref(),
+                    action.is_some(),
+                    *size,
+                    *top,
+                    1.0,
+                );
                 (l.w, l.h)
             }
-            Hud::Countdown { .. } => (250.0, 52.0),
-            Hud::Recording { drawing, .. } => (if drawing.is_some() { 250.0 } else { 214.0 }, 46.0),
-            Hud::Scrolling { .. } => (330.0, 46.0),
+            Hud::Countdown { .. } => (186.0, PILL_H),
+            Hud::Recording { drawing, .. } => {
+                (if drawing.is_some() { 290.0 } else { 248.0 }, PILL_H)
+            }
+            Hud::Scrolling { .. } => (240.0, PILL_H),
         }
     }
 
     /// The draw, pause and stop buttons of the recording HUD (device pixels).
     fn recording_buttons(w: f32, h: f32, s: f32) -> (RectF, RectF, RectF) {
-        let cy = h / 2.0;
-        let stop = RectF::new(w - 78.0 * s, cy - 15.0 * s, 68.0 * s, 30.0 * s);
-        let pause = RectF::new(stop.x - 36.0 * s, cy - 15.0 * s, 30.0 * s, 30.0 * s);
-        let draw = RectF::new(pause.x - 36.0 * s, cy - 15.0 * s, 30.0 * s, 30.0 * s);
+        let (y, d) = (h / 2.0 - 18.0 * s, 36.0 * s);
+        let stop = RectF::new(w - 88.0 * s, y, 78.0 * s, d);
+        let pause = RectF::new(stop.x - 42.0 * s, y, d, d);
+        let draw = RectF::new(pause.x - 42.0 * s, y, d, d);
         (draw, pause, stop)
     }
 
@@ -409,12 +449,27 @@ impl Hud {
                 title,
                 detail,
                 thumb,
+                action,
                 size,
+                top,
                 ..
             } => {
-                let l = Self::toast_layout(title, detail, thumb.as_ref(), *size, scale);
-                if l.close.inflate(4.0 * scale).contains(p) {
+                let l = Self::toast_layout(
+                    title,
+                    detail,
+                    thumb.as_ref(),
+                    action.is_some(),
+                    *size,
+                    *top,
+                    scale,
+                );
+                let on = |r: Option<RectF>| r.is_some_and(|r| r.inflate(3.0 * scale).contains(p));
+                if on(Some(l.close)) {
                     HudHit::Close
+                } else if on(l.folder) {
+                    HudHit::Folder
+                } else if on(l.edit) {
+                    HudHit::Edit
                 } else {
                     HudHit::Other
                 }
@@ -426,8 +481,11 @@ impl Hud {
     /// How often the content changes (it needs redraws that often), if at all.
     pub fn frame_interval(&self) -> Option<Duration> {
         Some(match self {
-            // The time bar along the bottom moves smoothly.
-            Hud::Toast { .. } => Duration::from_millis(33),
+            // The rings move smoothly.
+            Hud::Toast { .. }
+            | Hud::Countdown { .. }
+            | Hud::Scrolling { .. }
+            | Hud::Recording { saving: true, .. } => Duration::from_millis(33),
             _ => Duration::from_millis(200),
         })
     }
@@ -451,155 +509,169 @@ impl Hud {
                 title,
                 detail,
                 thumb,
+                action,
                 tone,
                 size,
+                top,
                 left,
                 pointer,
-                ..
             } => {
-                let l = Self::toast_layout(title, detail, thumb.as_ref(), *size, s);
+                let l = Self::toast_layout(
+                    title,
+                    detail,
+                    thumb.as_ref(),
+                    action.is_some(),
+                    *size,
+                    *top,
+                    s,
+                );
                 let col = tone.color();
+                let over = match pointer {
+                    Some(p) if hovered => self.hit(*p, fw, fh, s),
+                    _ => HudHit::Other,
+                };
 
-                // The picture of the snip, rounded, filling its box.
-                if let (Some(r), Some(img)) = (l.thumb, thumb) {
-                    let (px, iw, ih) = cover(img, r.w / r.h);
-                    c.draw_image(&px, iw, ih, r, 7.0 * s);
-                    c.stroke_rrect(r, 7.0 * s, 1.0 * s, Color::rgba(255, 255, 255, 22));
+                let mut detail_col = theme::TEXT_DIM;
+                if let (true, Some(img)) = (l.picture, thumb) {
+                    // The picture fills the card and darkens towards the
+                    // text, so that stays readable on any snip.
+                    let all = RectF::new(0.0, 0.0, fw, fh);
+                    let (px, iw, ih) = cover(img, fw / fh);
+                    c.draw_image(&px, iw, ih, all, 0.0);
+                    if let Some(path) = crate::gfx::rrect_path(all, 0.0) {
+                        let shade = Color::rgb(0x10, 0x11, 0x14);
+                        let (clear, dark) = if *top {
+                            (132.0 * s, 54.0 * s)
+                        } else {
+                            (fh - 132.0 * s, fh - 54.0 * s)
+                        };
+                        c.fill_path_gradient(
+                            &path,
+                            Pt::new(0.0, clear),
+                            shade.alpha(0.0),
+                            Pt::new(0.0, dark),
+                            shade.alpha(0.92),
+                        );
+                    }
+                    detail_col = Color::rgb(0xC9, 0xCA, 0xD0);
                 }
 
-                // The round icon: a small badge on the picture's corner, or
-                // a tinted circle on its own.
-                let (bc, br) = l.badge;
-                let on_picture = matches!(size, ToastSize::Medium) && l.thumb.is_some();
-                if on_picture {
-                    c.fill_circle(bc, br + 2.5 * s, theme::PANEL_SOLID);
-                    c.fill_circle(bc, br, col);
-                    draw_tone_icon(&mut c, *tone, bc, br * 1.15, theme::PANEL_SOLID);
+                // The ring: the sign inside, the time left around it. On a
+                // pill it is the close button while the pointer is there.
+                let (rc, rr) = l.ring;
+                let closes = hovered && !l.picture;
+                let disc = if closes && over == HudHit::Close {
+                    BUTTON_OVER
                 } else {
-                    c.fill_circle(bc, br, col.alpha(0.16));
-                    draw_tone_icon(&mut c, *tone, bc, br * 1.05, col);
+                    theme::PANEL_SOLID
+                };
+                draw_ring(&mut c, rc, rr, disc, col, 0.0, *left, s);
+                if closes {
+                    icons::draw(&mut c, icons::Icon::Close, rc, rr * 0.9, theme::TEXT);
+                } else {
+                    draw_tone_icon(&mut c, *tone, rc, rr, col);
                 }
 
                 // Title and detail, centred as a block on `text_cy`.
-                let max_w = fw - l.text_x - 36.0 * s;
-                let title_fit = ellipsize(title, l.title_em, max_w);
-                if detail.is_empty() {
-                    let base = face.baseline_for_center(l.text_cy, l.title_em);
-                    face.draw(&mut c, &title_fit, l.text_x, base, l.title_em, theme::TEXT);
+                let max_w = l.text_right - l.text_x;
+                let gap = 5.0 * s;
+                let (title_cy, detail_cy) = if detail.is_empty() {
+                    (l.text_cy, l.text_cy)
                 } else {
-                    let gap = 4.0 * s;
-                    let block = l.title_em + gap + l.detail_em;
-                    let top = l.text_cy - block / 2.0;
-                    let t_base = face.baseline_for_center(top + l.title_em / 2.0, l.title_em);
-                    let d_base = face.baseline_for_center(
+                    let top = l.text_cy - (l.title_em + gap + l.detail_em) / 2.0;
+                    (
+                        top + l.title_em / 2.0,
                         top + l.title_em + gap + l.detail_em / 2.0,
-                        l.detail_em,
-                    );
-                    face.draw(
-                        &mut c,
-                        &title_fit,
-                        l.text_x,
-                        t_base,
-                        l.title_em,
-                        theme::TEXT,
-                    );
-                    let detail_fit = ellipsize(detail, l.detail_em, max_w);
-                    face.draw(
-                        &mut c,
-                        &detail_fit,
-                        l.text_x,
-                        d_base,
-                        l.detail_em,
-                        theme::TEXT_DIM,
-                    );
+                    )
+                };
+                for (text, em, cy, col) in [
+                    (title, l.title_em, title_cy, theme::TEXT),
+                    (detail, l.detail_em, detail_cy, detail_col),
+                ] {
+                    if !text.is_empty() {
+                        let fit = ellipsize(text, em, max_w);
+                        let base = face.baseline_for_center(cy, em);
+                        face.draw(&mut c, &fit, l.text_x, base, em, col);
+                    }
                 }
 
-                // Close button, shown while the pointer is on the toast.
-                if hovered {
-                    let over = pointer.is_some_and(|p| l.close.inflate(4.0 * s).contains(p));
-                    let bg = if over {
-                        Color::rgba(255, 255, 255, 40)
-                    } else if l.thumb.is_some() && matches!(size, ToastSize::Large) {
-                        Color::rgba(0, 0, 0, 140)
-                    } else {
-                        Color::rgba(255, 255, 255, 14)
-                    };
-                    c.fill_circle(l.close.center(), l.close.w / 2.0, bg);
-                    icons::draw(
-                        &mut c,
-                        icons::Icon::Close,
-                        l.close.center(),
-                        13.0 * s,
-                        theme::TEXT,
-                    );
+                // Buttons on the picture, shown while the pointer is on it.
+                if hovered && l.picture {
+                    for (r, hit, icon, label) in [
+                        (l.edit, HudHit::Edit, icons::Icon::Pen, "Edit"),
+                        (l.folder, HudHit::Folder, icons::Icon::Folder, "Folder"),
+                        (Some(l.close), HudHit::Close, icons::Icon::Close, ""),
+                    ] {
+                        let Some(r) = r else { continue };
+                        let on = over == hit;
+                        let (bg, fg) = match (hit, on) {
+                            (HudHit::Edit, false) => (theme::TEXT, theme::PANEL_SOLID),
+                            (HudHit::Edit, true) => (theme::ACCENT, Color::WHITE),
+                            (_, false) => (BUTTON, Color::WHITE),
+                            (_, true) => (BUTTON_OVER, Color::WHITE),
+                        };
+                        c.fill_rrect(r, r.h / 2.0, bg);
+                        let cy = r.center().y;
+                        if label.is_empty() {
+                            icons::draw(&mut c, icon, r.center(), 15.0 * s, fg);
+                        } else {
+                            icons::draw(&mut c, icon, Pt::new(r.x + 21.0 * s, cy), 16.0 * s, fg);
+                            let em = 12.5 * s;
+                            let base = face.baseline_for_center(cy, em);
+                            face.draw(&mut c, label, r.x + 34.0 * s, base, em, fg);
+                        }
+                    }
                 }
-
-                // Time left, as a thin bar along the bottom edge.
-                let bar = 3.0 * s;
-                c.fill_rect(
-                    RectF::new(0.0, fh - bar, fw * left.clamp(0.0, 1.0), bar),
-                    col.alpha(0.85),
-                );
             }
-            Hud::Countdown { deadline } => {
+            Hud::Countdown { deadline, total } => {
                 let left = deadline
                     .saturating_duration_since(Instant::now())
-                    .as_secs_f32()
-                    .ceil()
-                    .max(1.0) as u32;
-                icons::draw(
+                    .as_secs_f32();
+                let (rc, rr) = pill_ring(fh, s);
+                let part = left / total.as_secs_f32().max(0.001);
+                draw_ring(
                     &mut c,
-                    icons::Icon::Timer,
-                    Pt::new(26.0 * s, fh / 2.0),
-                    22.0 * s,
+                    rc,
+                    rr,
+                    theme::PANEL_SOLID,
                     theme::ACCENT,
+                    0.0,
+                    part,
+                    s,
                 );
-                let base = face.baseline_for_center(fh / 2.0, 14.0 * s);
-                let x = 46.0 * s;
-                let adv = face.draw(&mut c, "Snip in ", x, base, 14.0 * s, theme::TEXT_DIM);
-                face.draw(
-                    &mut c,
-                    &format!("{left}"),
-                    x + adv,
-                    base,
-                    14.0 * s,
-                    theme::TEXT,
-                );
-                let hint = "click to cancel";
-                let hw = face.measure(hint, 10.5 * s);
-                face.draw(
-                    &mut c,
-                    hint,
-                    fw - hw - 12.0 * s,
-                    base,
-                    10.5 * s,
-                    theme::ICON_DISABLED,
-                );
+                // Clicking anywhere cancels.
+                if hovered {
+                    icons::draw(&mut c, icons::Icon::Close, rc, rr * 0.9, theme::TEXT);
+                } else {
+                    let n = format!("{}", left.ceil().max(1.0) as u32);
+                    face.draw_centered(&mut c, &n, rc.x, rc.y, 15.0 * s, theme::TEXT);
+                }
+                draw_pill_text(&mut c, "Snip coming up", "Click to cancel", fh, s);
             }
             Hud::Scrolling { height, auto } => {
-                let cy = fh / 2.0;
-                icons::draw(
+                let (rc, rr) = pill_ring(fh, s);
+                draw_ring(
                     &mut c,
-                    icons::Icon::Scroll,
-                    Pt::new(24.0 * s, cy),
-                    20.0 * s,
+                    rc,
+                    rr,
+                    theme::PANEL_SOLID,
                     theme::ACCENT,
+                    spin(),
+                    0.25,
+                    s,
                 );
+                icons::draw(&mut c, icons::Icon::Scroll, rc, rr, theme::ACCENT);
                 let rows = height.load(Ordering::Relaxed);
-                let label = if *auto {
-                    format!("Scrolling... {rows} px")
+                let title = if *auto { "Scrolling" } else { "Scroll now" };
+                draw_pill_text(&mut c, title, &format!("{rows} px"), fh, s);
+                let btn = RectF::new(fw - 76.0 * s, fh / 2.0 - 18.0 * s, 66.0 * s, 36.0 * s);
+                let (bg, fg) = if hovered {
+                    (theme::ACCENT, Color::WHITE)
                 } else {
-                    format!("Scroll now... {rows} px")
+                    (theme::TEXT, theme::PANEL_SOLID)
                 };
-                let base = face.baseline_for_center(cy, 13.0 * s);
-                face.draw(&mut c, &label, 44.0 * s, base, 13.0 * s, theme::TEXT);
-                let btn = RectF::new(fw - 78.0 * s, cy - 15.0 * s, 68.0 * s, 30.0 * s);
-                c.fill_rrect(
-                    btn,
-                    7.0 * s,
-                    if hovered { theme::ACCENT } else { theme::HOVER },
-                );
-                face.draw_centered(&mut c, "Done", btn.center().x, cy, 12.5 * s, Color::WHITE);
+                c.fill_rrect(btn, btn.h / 2.0, bg);
+                face.draw_centered(&mut c, "Done", btn.center().x, fh / 2.0, 12.5 * s, fg);
             }
             Hud::Recording {
                 control,
@@ -608,24 +680,29 @@ impl Hud {
                 drawing,
             } => {
                 let cy = fh / 2.0;
+                let (rc, rr) = pill_ring(fh, s);
+                let panel = theme::PANEL_SOLID;
                 if *saving {
-                    face.draw_centered(
-                        &mut c,
-                        "Saving recording...",
-                        fw / 2.0,
-                        cy,
-                        13.0 * s,
-                        theme::TEXT,
-                    );
+                    draw_ring(&mut c, rc, rr, panel, theme::ACCENT, spin(), 0.25, s);
+                    icons::draw(&mut c, icons::Icon::Video, rc, rr, theme::ACCENT);
+                    draw_pill_text(&mut c, "Saving recording...", "", fh, s);
                     return;
                 }
                 let paused = control.is_paused();
                 let elapsed = control.elapsed();
-                // Blink the dot once a second; hold it dim while paused.
+                // The ring fills once a minute. The dot blinks once a second
+                // and is held dim while paused.
+                let minute = (elapsed.as_secs_f32() % 60.0) / 60.0;
                 let on = !paused && elapsed.as_millis() % 1000 < 600;
+                let ring = if paused {
+                    theme::TEXT_DIM
+                } else {
+                    theme::DANGER
+                };
+                draw_ring(&mut c, rc, rr, panel, ring, 0.0, minute, s);
                 c.fill_circle(
-                    Pt::new(22.0 * s, cy),
-                    6.0 * s,
+                    rc,
+                    6.5 * s,
                     if on {
                         theme::DANGER
                     } else {
@@ -633,69 +710,36 @@ impl Hud {
                     },
                 );
                 let label = crate::record::format_elapsed(elapsed);
-                let base = face.baseline_for_center(cy, 14.5 * s);
-                face.draw(
-                    &mut c,
-                    &label,
-                    38.0 * s,
-                    base,
-                    14.5 * s,
-                    if paused { theme::TEXT_DIM } else { theme::TEXT },
-                );
-                let (draw, pause, btn) = Self::recording_buttons(fw, fh, s);
+                let em = 15.0 * s;
+                let col = if paused { theme::TEXT_DIM } else { theme::TEXT };
+                let base = face.baseline_for_center(cy, em);
+                face.draw(&mut c, &label, PILL_TEXT_X * s, base, em, col);
+
+                let (draw, pause, stop) = Self::recording_buttons(fw, fh, s);
                 let over = |r: RectF| hovered && pointer.is_some_and(|p| r.contains(p));
+                let bg = |r: RectF| if over(r) { BUTTON_OVER } else { BUTTON };
                 if let Some(on) = *drawing {
-                    if on {
-                        c.fill_rrect(draw, 7.0 * s, theme::ACCENT);
-                    } else if over(draw) {
-                        c.fill_rrect(draw, 7.0 * s, theme::HOVER);
-                    }
-                    icons::draw(
-                        &mut c,
-                        icons::Icon::Pen,
-                        draw.center(),
-                        18.0 * s,
-                        Color::WHITE,
-                    );
+                    let fill = if on { theme::ACCENT } else { bg(draw) };
+                    c.fill_circle(draw.center(), draw.h / 2.0, fill);
+                    let at = draw.center();
+                    icons::draw(&mut c, icons::Icon::Pen, at, 17.0 * s, Color::WHITE);
                 }
-                if over(pause) || paused {
-                    c.fill_rrect(pause, 7.0 * s, theme::HOVER);
-                }
-                icons::draw(
-                    &mut c,
-                    if paused {
-                        icons::Icon::Play
-                    } else {
-                        icons::Icon::Pause
-                    },
-                    pause.center(),
-                    18.0 * s,
-                    Color::WHITE,
-                );
-                c.fill_rrect(
-                    btn,
-                    7.0 * s,
-                    if hovered && !over(pause) && !(drawing.is_some() && over(draw)) {
-                        theme::DANGER
-                    } else {
-                        theme::HOVER
-                    },
-                );
-                icons::draw(
-                    &mut c,
-                    icons::Icon::Stop,
-                    Pt::new(btn.x + 17.0 * s, cy),
-                    18.0 * s,
-                    Color::WHITE,
-                );
-                face.draw(
-                    &mut c,
-                    "Stop",
-                    btn.x + 30.0 * s,
-                    face.baseline_for_center(cy, 12.5 * s),
-                    12.5 * s,
-                    Color::WHITE,
-                );
+                c.fill_circle(pause.center(), pause.h / 2.0, bg(pause));
+                let icon = if paused {
+                    icons::Icon::Play
+                } else {
+                    icons::Icon::Pause
+                };
+                icons::draw(&mut c, icon, pause.center(), 17.0 * s, Color::WHITE);
+                // Anywhere but on the other buttons stops.
+                let stops = hovered && !over(pause) && !(drawing.is_some() && over(draw));
+                let fill = if stops { theme::DANGER } else { BUTTON };
+                c.fill_rrect(stop, stop.h / 2.0, fill);
+                let at = Pt::new(stop.x + 22.0 * s, cy);
+                icons::draw(&mut c, icons::Icon::Stop, at, 17.0 * s, Color::WHITE);
+                let em = 12.5 * s;
+                let base = face.baseline_for_center(cy, em);
+                face.draw(&mut c, "Stop", stop.x + 35.0 * s, base, em, Color::WHITE);
             }
         }
     }
@@ -732,6 +776,77 @@ fn cover(img: &Image, aspect: f32) -> (Vec<u32>, u32, u32) {
         ));
     }
     (px, cw, ch)
+}
+
+/// The ring at the left end of a pill `h` device pixels high: centre, radius.
+fn pill_ring(h: f32, s: f32) -> (Pt, f32) {
+    (Pt::new(h / 2.0, h / 2.0), h / 2.0 - 10.0 * s)
+}
+
+/// Where a ring that keeps turning starts now (in turns).
+fn spin() -> f32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f32() % 1.2 / 1.2
+}
+
+/// A round disc with a ring of which the part `part` (0 to 1), clockwise
+/// from `start` (in turns from the top), is lit.
+#[allow(clippy::too_many_arguments)]
+fn draw_ring(
+    c: &mut Canvas,
+    at: Pt,
+    r: f32,
+    disc: Color,
+    col: Color,
+    start: f32,
+    part: f32,
+    s: f32,
+) {
+    let line = 2.5 * s;
+    let mid = r - line / 2.0;
+    c.fill_circle(at, r, disc);
+    c.stroke_circle(at, mid, line, col.alpha(0.25));
+    if let Some(arc) = arc_path(at, mid, start, part) {
+        c.stroke_path(&arc, line, col);
+    }
+}
+
+/// Title and detail (or only a title) next to a pill's ring.
+fn draw_pill_text(c: &mut Canvas, title: &str, detail: &str, h: f32, s: f32) {
+    let face = text::ui();
+    let (te, de, gap) = (14.0 * s, 12.0 * s, 5.0 * s);
+    let x = PILL_TEXT_X * s;
+    if detail.is_empty() {
+        let base = face.baseline_for_center(h / 2.0, te);
+        face.draw(c, title, x, base, te, theme::TEXT);
+        return;
+    }
+    let top = (h - te - gap - de) / 2.0;
+    let base = face.baseline_for_center(top + te / 2.0, te);
+    face.draw(c, title, x, base, te, theme::TEXT);
+    let base = face.baseline_for_center(top + te + gap + de / 2.0, de);
+    face.draw(c, detail, x, base, de, theme::TEXT_DIM);
+}
+
+/// The part `part` (0 to 1) of a circle, clockwise from `start` (in turns
+/// from the top).
+fn arc_path(at: Pt, r: f32, start: f32, part: f32) -> Option<tiny_skia::Path> {
+    let part = part.clamp(0.0, 1.0);
+    let steps = (part * 72.0).ceil() as usize;
+    if steps == 0 {
+        return None;
+    }
+    let mut pb = tiny_skia::PathBuilder::new();
+    for i in 0..=steps {
+        let a = (start + part * i as f32 / steps as f32) * std::f32::consts::TAU;
+        let (x, y) = (at.x + r * a.sin(), at.y - r * a.cos());
+        if i == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+    }
+    pb.finish()
 }
 
 /// The sign inside a toast's round icon: a tick, an exclamation mark or
@@ -868,7 +983,8 @@ mod tests {
         }
         huds.extend([
             Hud::Countdown {
-                deadline: Instant::now() + std::time::Duration::from_secs(3),
+                deadline: Instant::now() + Duration::from_secs(3),
+                total: Duration::from_secs(3),
             },
             Hud::Recording {
                 control: Arc::new(Control::new()),
@@ -919,8 +1035,9 @@ mod tests {
             assert!(pause.right() < stop.x, "buttons overlap");
             if drawing.is_some() {
                 assert!(draw.right() < pause.x, "buttons overlap");
-                // The time ("59:59" ends near 90 px) keeps clear of the buttons.
-                assert!(draw.x >= 95.0, "no room for the time");
+                // The time keeps clear of the buttons, also after an hour.
+                let time = PILL_TEXT_X + text::ui().measure("100:00", 15.0);
+                assert!(draw.x > time, "no room for the time");
             }
             assert_eq!(hud.hit(pause.center(), w, h, 1.0), HudHit::Pause);
             assert_eq!(hud.hit(stop.center(), w, h, 1.0), HudHit::Stop);
@@ -965,9 +1082,65 @@ mod tests {
         for size in [ToastSize::Small, ToastSize::Medium, ToastSize::Large] {
             let hud = Hud::toast("Copied".into(), "x".into(), None, None, size);
             let (w, h) = hud.size();
-            assert_eq!(hud.hit(Pt::new(w - 20.0, 20.0), w, h, 1.0), HudHit::Close);
-            assert_eq!(hud.hit(Pt::new(w / 2.0, h - 6.0), w, h, 1.0), HudHit::Other);
+            assert_eq!(hud.hit(Pt::new(h / 2.0, h / 2.0), w, h, 1.0), HudHit::Close);
+            assert_eq!(hud.hit(Pt::new(w - 6.0, h / 2.0), w, h, 1.0), HudHit::Other);
         }
+    }
+
+    #[test]
+    fn picture_toast_buttons_are_hit() {
+        for size in [ToastSize::Medium, ToastSize::Large] {
+            for file in [None, Some(PathBuf::from("snip.png"))] {
+                let saved = file.is_some();
+                let img = Some(sample_image());
+                let hud = Hud::toast("Copied".into(), "x".into(), img, file, size);
+                let (w, h) = hud.size();
+                let at = |x: f32| hud.hit(Pt::new(x, 28.0), w, h, 1.0);
+                let if_saved = |hit| if saved { hit } else { HudHit::Other };
+                assert_eq!(at(w - 28.0), HudHit::Close);
+                assert_eq!(at(w - 90.0), if_saved(HudHit::Folder));
+                assert_eq!(at(w - 180.0), if_saved(HudHit::Edit));
+                assert_eq!(
+                    hud.hit(Pt::new(w / 2.0, h - 20.0), w, h, 1.0),
+                    HudHit::Other
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_toast_at_the_top_has_its_text_at_the_top() {
+        for size in [ToastSize::Medium, ToastSize::Large] {
+            let toast = |top| {
+                let (img, file) = (Some(sample_image()), Some(PathBuf::from("snip.png")));
+                Hud::toast("Copied".into(), "x".into(), img, file, size).at_top(top)
+            };
+            let (w, h) = toast(true).size();
+            assert_eq!((w, h), toast(false).size());
+            let hit = |top, y| toast(top).hit(Pt::new(w - 28.0, y), w, h, 1.0);
+            assert_eq!(hit(false, 28.0), HudHit::Close);
+            assert_eq!(hit(true, h - 28.0), HudHit::Close);
+            assert_eq!(hit(true, 28.0), HudHit::Other);
+        }
+    }
+
+    /// `KRAB_PREVIEW=out cargo test --lib preview_top_toast -- --ignored`
+    /// writes out-toast.png.
+    #[test]
+    #[ignore]
+    fn preview_top_toast() {
+        let base = std::env::var("KRAB_PREVIEW").unwrap_or_else(|_| "preview".into());
+        let (img, file) = (Some(sample_image()), Some(PathBuf::from("snip.png")));
+        let (title, detail) = ("Copied to clipboard", "Saved to Screenshots");
+        let hud =
+            Hud::toast(title.into(), detail.into(), img, file, ToastSize::Medium).at_top(true);
+        let (w, h) = hud.size();
+        let (w, h) = (w as u32, h as u32);
+        let mut buf = vec![0u32; (w * h) as usize];
+        hud.render(&mut buf, w, h, 1.0, true);
+        let rgba = crate::gfx::argb_to_rgba(&buf);
+        let path = format!("{base}-toast.png");
+        image::save_buffer(path, &rgba, w, h, image::ColorType::Rgba8).unwrap();
     }
 
     #[test]

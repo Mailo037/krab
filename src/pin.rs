@@ -85,17 +85,16 @@ impl Pin {
             0.0,
         );
         let hovered = self.pointer.is_some();
-        let edge = if hovered {
-            theme::ACCENT
-        } else {
-            theme::ACCENT.alpha(0.55)
-        };
-        c.stroke_rrect(
-            RectF::new(0.0, 0.0, fw, fh).inflate(-0.5 * scale),
-            0.0,
-            scale.max(1.0),
-            edge,
-        );
+        // Windows and macOS set the window off with a shadow; elsewhere a
+        // thin edge has to do that.
+        if cfg!(target_os = "linux") {
+            c.stroke_rrect(
+                RectF::new(0.0, 0.0, fw, fh).inflate(-0.5 * scale),
+                0.0,
+                scale.max(1.0),
+                theme::ACCENT.alpha(0.55),
+            );
+        }
         if hovered {
             let r = Self::close_rect(fw, scale);
             let bg = if self.over_close(fw, scale) {

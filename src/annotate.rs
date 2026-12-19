@@ -48,7 +48,7 @@ impl Tool {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Shape {
     Stroke {
         pts: Vec<Pt>,
@@ -102,7 +102,7 @@ pub enum Shape {
 pub const MAGNIFY_ZOOM: [f32; 3] = [1.5, 2.0, 3.0];
 
 /// Text colour that reads well on `bg`.
-fn ink_on(bg: Color) -> Color {
+pub fn ink_on(bg: Color) -> Color {
     if bg.luma() > 170.0 {
         Color::rgb(0x1C, 0x1C, 0x1E)
     } else {
@@ -151,7 +151,7 @@ fn measure_label_rect(a: Pt, b: Pt, size: f32) -> RectF {
     RectF::new(mid.x + nx * off - w / 2.0, mid.y + ny * off - h / 2.0, w, h)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Annotation {
     pub shape: Shape,
     pub color: Color,
@@ -212,6 +212,48 @@ fn regrip(from: RectF, grip: Grip, p: Pt, keep_ratio: bool) -> RectF {
 fn shift(p: &mut Pt, dx: f32, dy: f32) {
     p.x += dx;
     p.y += dy;
+}
+
+impl Annotation {
+    /// Scaled by `k`, then moved by (`dx`, `dy`).
+    pub fn mapped(&self, k: f32, dx: f32, dy: f32) -> Annotation {
+        let mut a = self.clone();
+        let pt = |p: &mut Pt| *p = Pt::new(p.x * k + dx, p.y * k + dy);
+        let rect = |r: &mut RectF| *r = RectF::new(r.x * k + dx, r.y * k + dy, r.w * k, r.h * k);
+        match &mut a.shape {
+            Shape::Stroke { pts, .. } => pts.iter_mut().for_each(pt),
+            Shape::Line { a, b, .. } => {
+                pt(a);
+                pt(b);
+            }
+            Shape::Rect(r)
+            | Shape::Ellipse(r)
+            | Shape::Pixelate(r)
+            | Shape::Blur(r)
+            | Shape::Fill(r)
+            | Shape::Magnify { r, .. } => rect(r),
+            Shape::Text { pos, size, .. } => {
+                pt(pos);
+                *size *= k;
+            }
+            Shape::Step { at, r, .. } => {
+                pt(at);
+                *r *= k;
+            }
+            Shape::Callout { tip, pos, size, .. } => {
+                pt(tip);
+                pt(pos);
+                *size *= k;
+            }
+            Shape::Measure { a, b, size } => {
+                pt(a);
+                pt(b);
+                *size *= k;
+            }
+        }
+        a.width *= k;
+        a
+    }
 }
 
 /// The frozen screenshot annotations are drawn over (needed by pixelate).

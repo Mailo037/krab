@@ -22,6 +22,7 @@ pub(super) enum Part {
     Toolbar(bool),
     Props,
     Palette,
+    Apps,
     Tooltip,
     /// A menu, by its serial number.
     Menu(u64),
@@ -43,7 +44,7 @@ fn dim_row(dst: &mut [u32], src: &[u32]) {
 }
 
 #[inline(always)]
-fn dim(p: u32) -> u32 {
+pub(super) fn dim(p: u32) -> u32 {
     let half = (p >> 1) & 0x007F_7F7F;
     let sixteenth = (p >> 4) & 0x000F_0F0F;
     0xFF00_0000 | (half - sixteenth)
@@ -101,6 +102,9 @@ impl Overlay {
         if (w, h) == (self.w, self.h) {
             return;
         }
+        if self.windowed {
+            return self.relayout(w, h);
+        }
         // Resampling starts from the capture as taken, not an isolated window.
         self.restore_patch();
         let (src, sw, sh) = match self.original.take() {
@@ -122,6 +126,8 @@ impl Overlay {
             self.px = px;
             self.original = Some((src, sw, sh));
         }
+        self.app_hover = None;
+        let before = self.w;
         let (kx, ky) = (w as f32 / sw as f32, h as f32 / sh as f32);
         let scale = |r: RectI| {
             RectF::new(
@@ -148,6 +154,9 @@ impl Overlay {
         self.zoom = 1.0;
         self.view = Pt::new(0.0, 0.0);
         self.clear_selection();
+        if before > 0 {
+            self.restore_again(w as f32 / before as f32);
+        }
     }
 
     /// Everything the frame depends on, computed once per frame.
@@ -160,11 +169,12 @@ impl Overlay {
             Drag::NewRect { start } => Some(
                 RectF::from_points(start, self.cursor)
                     .round()
-                    .intersect(&full),
+                    .intersect(&self.area().round()),
             ),
             _ => None,
         };
-        let hover_target = (self.sel.is_none() && idle && self.cursor_inside && !over_bar)
+        let pointed = (self.cursor_inside && !over_bar) || self.app_hover.is_some();
+        let hover_target = (self.sel.is_none() && idle && pointed)
             .then(|| match self.ui.mode {
                 Mode::Window => Some(self.hover_window.unwrap_or(full)),
                 Mode::Fullscreen => Some(full),
@@ -224,6 +234,9 @@ impl Overlay {
         }
         if !f.bars.palette.is_empty() {
             parts.push(Part::Palette);
+        }
+        if f.bars.apps.is_some() {
+            parts.push(Part::Apps);
         }
         if f.idle && self.menu.is_none() && self.hover_btn.is_some() {
             parts.push(Part::Tooltip);
@@ -425,7 +438,11 @@ impl Overlay {
             return None;
         }
         self.ensure_size(w, h);
+        self.keep_picture_selected();
         let f = self.frame_info();
+        if f.bars.apps.is_some() {
+            self.load_icons();
+        }
         self.track_fades(&f);
         self.update_layer(&f);
         if self.zoom > 1.0 {
@@ -601,8 +618,9 @@ impl Overlay {
                     c.fill_circle(hp, 3.0 * s, Color::WHITE);
                 }
             }
-            if !self.live {
-                self.draw_size_label(c, rf, (r.w, r.h), bars.above);
+            // An edit window has it in its top bar.
+            if !self.live && !self.windowed {
+                self.draw_size_label(c, rf, self.shown_size(r.to_f()), bars.above);
             }
         }
         if let Drag::Lasso { pts } = &self.drag {
@@ -614,7 +632,9 @@ impl Overlay {
             self.draw_text_edit(c);
         }
 
+        self.draw_title(c, bars);
         self.draw_toolbars(c, f);
+        self.draw_question(c);
     }
 
     /// The picked object's frame and handles, and an outline on the object
@@ -762,8 +782,15 @@ impl Overlay {
                 }
             });
         }
+        if let Some(list) = &bars.apps {
+            // It drops out of the toolbar.
+            let a = self.fade(Part::Apps);
+            c.layer(a, 0.0, (a - 1.0) * 6.0 * s, |c| self.draw_app_list(c, list));
+        }
         if idle && self.menu.is_none() {
-            if let Some(btn) = self.hover_btn {
+            // The list already tells what the window button does.
+            let told = |b: &Btn| bars.apps.is_some() && *b == Btn::Mode(Mode::Window);
+            if let Some(btn) = self.hover_btn.filter(|b| !told(b)) {
                 c.layer(self.fade(Part::Tooltip), 0.0, 0.0, |c| {
                     self.draw_tooltip(c, bars, btn)
                 });
@@ -800,6 +827,7 @@ impl Overlay {
                 (Kind::Record, _) => "Drag to choose the area to record",
                 (_, Mode::Rect) => "Drag to select an area",
                 (_, Mode::Freeform) => "Draw around what you want to capture",
+                (_, Mode::Window) if bars.apps.is_some() => "Click a window or choose it above",
                 (_, Mode::Window) => "Click a window",
                 (_, Mode::Fullscreen) => "Click to capture this screen",
             };
@@ -845,7 +873,7 @@ impl Overlay {
         )
     }
 
-    /// How far the view is zoomed in, in the top-left corner.
+    /// How far the view is zoomed in, in a corner at the top.
     fn draw_zoom_badge(&self, c: &mut Canvas) {
         let s = self.scale;
         let em = theme::FONT * s;
@@ -859,7 +887,18 @@ impl Overlay {
         let (lw, hw) = (face.measure(&label, em), face.measure(hint, em));
         let icon = 16.0 * s;
         let pw = 10.0 * s + icon + 6.0 * s + lw + 14.0 * s + hw + 12.0 * s;
-        let r = RectF::new((12.0 * s).round(), (12.0 * s).round(), pw, 28.0 * s);
+        // In an edit window on the right, clear of the tooltips on the left.
+        let x = if self.windowed {
+            self.w as f32 - pw - 12.0 * s
+        } else {
+            12.0 * s
+        };
+        let r = RectF::new(
+            x.round(),
+            (self.title_height() + 12.0 * s).round(),
+            pw,
+            28.0 * s,
+        );
         c.shadow(r, r.h / 2.0, 8.0 * s, 0.4);
         c.fill_rrect(r, r.h / 2.0, theme::PANEL);
         let cy = r.y + r.h / 2.0;
@@ -916,7 +955,7 @@ impl Overlay {
         let label = format!("{} \u{00D7} {}", size.0, size.1);
         let em = theme::FONT * s;
         let tw = text::ui().measure(&label, em);
-        let (pw, ph) = (tw + 14.0 * s, 22.0 * s);
+        let (pw, ph) = (tw + 20.0 * s, 24.0 * s);
         let outside_y = sel.y - ph - 7.0 * s;
         let y = if outside_y < 4.0 * s || bar_above {
             sel.y + 7.0 * s
@@ -926,7 +965,7 @@ impl Overlay {
         let x = (sel.x + if y > sel.y { 7.0 * s } else { 0.0 })
             .clamp(4.0 * s, (self.w as f32 - pw - 4.0 * s).max(4.0 * s));
         let r = RectF::new(x.round(), y.round(), pw, ph);
-        c.fill_rrect(r, 6.0 * s, theme::PANEL);
+        c.fill_rrect(r, r.h / 2.0, theme::PANEL);
         text::ui().draw_centered(c, &label, r.x + r.w / 2.0, r.y + r.h / 2.0, em, theme::TEXT);
     }
 
@@ -953,7 +992,7 @@ impl Overlay {
 
     fn draw_bar(&self, c: &mut Canvas, bar: &Bar) {
         let s = self.scale;
-        c.panel(bar.rect, theme::BAR_RADIUS * s, s);
+        c.panel(bar.rect, bar.rect.h / 2.0, s);
         for x in &bar.seps {
             let (y0, y1) = (bar.rect.y + 11.0 * s, bar.rect.bottom() - 11.0 * s);
             c.fill_rect(
@@ -966,7 +1005,7 @@ impl Overlay {
         }
     }
 
-    fn draw_slot(&self, c: &mut Canvas, btn: Btn, r: RectF) {
+    pub(super) fn draw_slot(&self, c: &mut Canvas, btn: Btn, r: RectF) {
         let s = self.scale;
         let hovered =
             self.hover_btn == Some(btn) && matches!(self.drag, Drag::None | Drag::Button(_));
@@ -974,7 +1013,7 @@ impl Overlay {
         let active = self.btn_active(btn);
         let enabled = self.btn_enabled(btn);
         let center = r.center();
-        let radius = theme::BTN_RADIUS * s;
+        let radius = r.h / 2.0;
 
         match btn {
             Btn::Color(i) => {
@@ -991,10 +1030,11 @@ impl Overlay {
                 return;
             }
             Btn::Width(i) => {
+                let round = r.w.min(r.h) / 2.0;
                 if active {
-                    c.fill_rrect(r, radius, theme::PRESSED);
+                    c.fill_circle(center, round, theme::PRESSED);
                 } else if hovered {
-                    c.fill_rrect(r, radius, theme::HOVER);
+                    c.fill_circle(center, round, theme::HOVER);
                 }
                 let dot = (2.0 + i as f32 * 1.7) * s;
                 c.fill_circle(center, dot, if active { Color::WHITE } else { theme::ICON });
@@ -1124,7 +1164,15 @@ impl Overlay {
         let above_blocked = other.is_some_and(|o| o.rect.y < bar.rect.y);
         let below_y = bar.rect.bottom() + gap;
         let above_y = bar.rect.y - gap - ph;
-        let y = if (below_blocked || below_y + ph > self.h as f32 - 4.0 * s)
+        let y = if self.windowed {
+            if bar.rect.y < self.title_height() {
+                below_y
+            } else {
+                // Above the colours too, if they show.
+                let top = bars.props.as_ref().map_or(bar.rect.y, |b| b.rect.y);
+                top - gap - ph
+            }
+        } else if (below_blocked || below_y + ph > self.h as f32 - 4.0 * s)
             && !above_blocked
             && above_y >= 4.0 * s
         {

@@ -1,6 +1,6 @@
 //! Minimal 2D geometry helpers used across the app.
 
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Pt {
     pub x: f32,
     pub y: f32,
@@ -18,7 +18,7 @@ impl Pt {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct RectF {
     pub x: f32,
     pub y: f32,
@@ -86,7 +86,9 @@ impl RectF {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub struct RectI {
     pub x: i32,
     pub y: i32,

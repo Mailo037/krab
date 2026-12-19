@@ -1,5 +1,6 @@
 //! Toolbar geometry: where every button lives for the current state.
 
+use super::apps::AppList;
 use super::{Btn, Drag, Kind, Mode, Overlay};
 use crate::annotate::Tool;
 use crate::geom::{Pt, RectF};
@@ -26,6 +27,10 @@ pub(super) struct Bars {
     pub props: Option<Bar>,
     /// The open tool palette (one row, or two on narrow screens).
     pub palette: Vec<Bar>,
+    /// The buttons in the top bar of an edit window, drawn without a panel.
+    pub top: Vec<Bar>,
+    /// The open windows to choose from, in window mode.
+    pub apps: Option<AppList>,
     /// The main bar sits above the selection (affects label placement).
     pub above: bool,
 }
@@ -37,6 +42,7 @@ impl Bars {
             .chain(self.main2.iter())
             .chain(self.props.iter())
             .chain(self.palette.iter())
+            .chain(self.top.iter())
     }
 
     pub fn hit(&self, p: Pt) -> Option<Btn> {
@@ -47,7 +53,11 @@ impl Bars {
     }
 
     pub fn contains(&self, p: Pt) -> bool {
-        self.iter().any(|b| b.rect.contains(p))
+        self.iter().any(|b| b.rect.contains(p)) || self.over_apps(p)
+    }
+
+    pub fn over_apps(&self, p: Pt) -> bool {
+        self.apps.as_ref().is_some_and(|l| l.rect.contains(p))
     }
 }
 
@@ -101,6 +111,15 @@ const PALETTE: &[Option<Btn>] = &[
     Some(Btn::Tool(Tool::Pipette)),
 ];
 
+/// On the left of the top bar of an edit window.
+const WINDOW_BAR: &[Option<Btn>] = &[
+    Some(Btn::Undo),
+    Some(Btn::Redo),
+    Some(Btn::More),
+    None,
+    Some(Btn::Copy),
+];
+
 /// Number of buttons in the tool palette.
 #[cfg(test)]
 pub(super) fn palette_len() -> usize {
@@ -122,12 +141,28 @@ const PROPS_BAR: &[Option<Btn>] = &[
     Some(Btn::Width(2)),
 ];
 
-/// Before a recording: markup to show in it, and start.
-const RECORD_BAR: &[Option<Btn>] = &[
+/// Before a recording: markup to show in it, format, sound and start.
+const RECORD_BAR_MP4: &[Option<Btn>] = &[
     Some(Btn::Tools),
     None,
     Some(Btn::Undo),
     Some(Btn::Redo),
+    None,
+    Some(Btn::RecordFormat),
+    Some(Btn::RecordAudio),
+    None,
+    Some(Btn::Record),
+    None,
+    Some(Btn::Cancel),
+];
+
+const RECORD_BAR_GIF: &[Option<Btn>] = &[
+    Some(Btn::Tools),
+    None,
+    Some(Btn::Undo),
+    Some(Btn::Redo),
+    None,
+    Some(Btn::RecordFormat),
     None,
     Some(Btn::Record),
     None,
@@ -199,6 +234,12 @@ impl Overlay {
             Btn::Redact => Icon::Redact,
             Btn::Frame => Icon::Frame,
             Btn::Copy => Icon::Copy,
+            Btn::RecordFormat => Icon::Video,
+            Btn::RecordAudio => match self.opts.record_audio {
+                crate::audio::Source::Off => Icon::SoundOff,
+                crate::audio::Source::Mic => Icon::Mic,
+                crate::audio::Source::System | crate::audio::Source::Both => Icon::Sound,
+            },
             Btn::Record => Icon::Dot,
             Btn::Done => Icon::Check,
             Btn::Clear => Icon::Trash,
@@ -212,6 +253,22 @@ impl Overlay {
     pub(super) fn btn_label(&self, btn: Btn) -> Option<String> {
         match btn {
             Btn::Delay => Some(format!("{}s", self.ui.delay)),
+            Btn::RecordFormat => Some(
+                match self.opts.record_format {
+                    crate::record::Format::Mp4 => "MP4",
+                    crate::record::Format::Gif => "GIF",
+                }
+                .into(),
+            ),
+            Btn::RecordAudio => Some(
+                match self.opts.record_audio {
+                    crate::audio::Source::Off => "Off",
+                    crate::audio::Source::System => "Computer",
+                    crate::audio::Source::Mic => "Mic",
+                    crate::audio::Source::Both => "Both",
+                }
+                .into(),
+            ),
             Btn::Record => Some("Start recording".into()),
             Btn::Done => Some("Done".into()),
             _ => None,
@@ -252,7 +309,18 @@ impl Overlay {
             Btn::Redact => "Hide e-mails, numbers and keys".into(),
             Btn::Frame => "Background frame   F".into(),
             Btn::Copy => "Copy   Enter".into(),
+            Btn::RecordFormat => match self.opts.record_format {
+                crate::record::Format::Mp4 => "MP4 video - click for GIF".into(),
+                crate::record::Format::Gif => "GIF (no sound) - click for MP4".into(),
+            },
+            Btn::RecordAudio => match self.opts.record_audio {
+                crate::audio::Source::Off => "Sound: Off".into(),
+                crate::audio::Source::System => "Sound: Computer".into(),
+                crate::audio::Source::Mic => "Sound: Microphone".into(),
+                crate::audio::Source::Both => "Sound: Computer & Mic".into(),
+            },
             Btn::Record => "Start recording   Enter".into(),
+            Btn::Done if self.sketch => "Remove the drawing and close   Esc".into(),
             Btn::Done => "Stop drawing, keep the markup   Esc".into(),
             Btn::Clear => "Remove all markup".into(),
             Btn::Tools => "Markup tools".into(),
@@ -273,6 +341,7 @@ impl Overlay {
     pub(super) fn btn_mouse(&self, btn: Btn) -> &'static [Icon] {
         match btn {
             Btn::Delay => &[Icon::MouseWheel, Icon::MouseRight],
+            Btn::RecordFormat | Btn::RecordAudio => &[Icon::MouseWheel],
             // The wheel changes the width anywhere on the selection.
             Btn::Width(_) => &[Icon::MouseWheel],
             _ => &[],
@@ -286,9 +355,13 @@ impl Overlay {
             Btn::Width(_) => 30.0 * s,
             // Room for the small arrow next to the tool icon.
             Btn::Tools => (theme::BTN + 12.0) * s,
-            Btn::Delay | Btn::Record | Btn::Done => {
+            Btn::Delay | Btn::RecordFormat | Btn::RecordAudio | Btn::Record | Btn::Done => {
                 let label = self.btn_label(btn).unwrap_or_default();
-                let pad = if btn == Btn::Delay { 6.0 } else { 14.0 };
+                let pad = match btn {
+                    Btn::Delay => 6.0,
+                    Btn::RecordFormat | Btn::RecordAudio => 10.0,
+                    _ => 14.0,
+                };
                 theme::BTN * s + text::ui().measure(&label, theme::FONT * s) + pad * s
             }
             _ => theme::BTN * s,
@@ -353,18 +426,20 @@ impl Overlay {
             let (w, _) = self.bar_size(MODE_BAR, btn_h);
             let bar = self.build_bar(MODE_BAR, (sw - w) / 2.0, 18.0 * s, btn_h);
             return Bars {
+                apps: self.app_list(&bar),
                 main: Some(bar),
-                main2: None,
-                props: None,
-                palette: Vec::new(),
-                above: false,
+                ..Bars::default()
             };
         };
 
+        if self.windowed {
+            return self.window_bars();
+        }
         let record = self.ui.kind == Kind::Record;
         let items = match (record, self.live) {
             (_, true) => LIVE_BAR,
-            (true, _) => RECORD_BAR,
+            (true, _) if self.opts.record_format == crate::record::Format::Gif => RECORD_BAR_GIF,
+            (true, _) => RECORD_BAR_MP4,
             _ => TOOL_BAR,
         };
         let tools = if self.live_tools_only() {
@@ -449,7 +524,54 @@ impl Overlay {
             main2,
             props,
             palette,
+            top: Vec::new(),
+            apps: None,
             above,
+        }
+    }
+
+    /// The bars of an edit window. They never move: the tools are at the
+    /// bottom with colours and sizes above them, the rest is in the top bar.
+    fn window_bars(&self) -> Bars {
+        let s = self.scale;
+        let (w, h) = (self.w as f32, self.h as f32);
+        let btn_h = theme::BTN * s;
+        let middle = |items: &[Option<Btn>], bottom: f32, btn_h: f32| {
+            let (bw, bh) = self.bar_size(items, btn_h);
+            self.build_bar(items, (w - bw) / 2.0, bottom - bh, btn_h)
+        };
+        let tools = middle(PALETTE, h - 12.0 * s, btn_h);
+        let styled = self.tool.has_style() || self.picked_markup().is_some_and(|a| a.has_style());
+        let props = styled.then(|| middle(PROPS_BAR, tools.rect.y - 6.0 * s, 26.0 * s));
+
+        // Circles as big and as far apart as the window buttons across.
+        let size = 28.0 * s;
+        let y = (self.title_height() - size) / 2.0;
+        let mut x = y;
+        let mut slots = Vec::new();
+        for item in WINDOW_BAR {
+            match item {
+                Some(btn) => {
+                    let rect = RectF::new(x, y, size, size);
+                    slots.push(Slot { btn: *btn, rect });
+                    x += size + 4.0 * s;
+                }
+                None => x += 6.0 * s,
+            }
+        }
+        let actions = Bar {
+            rect: RectF::new(0.0, 0.0, x, self.title_height()),
+            slots,
+            seps: Vec::new(),
+        };
+        Bars {
+            main: Some(tools),
+            main2: None,
+            props,
+            palette: Vec::new(),
+            top: vec![actions],
+            apps: None,
+            above: false,
         }
     }
 

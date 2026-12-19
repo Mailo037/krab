@@ -1,4 +1,4 @@
-//! Recent snips, offered again in the tray menu.
+//! Recent snips, offered again in the tray menu and on the "Captures" page.
 //!
 //! Snips that were saved anyway (automatic saving, "Save as") are listed by
 //! their file; the others are kept as PNGs in Krab's cache folder. Only the
@@ -8,7 +8,10 @@
 use crate::output::Image;
 use std::path::{Path, PathBuf};
 
-pub const KEEP: usize = 20;
+pub const KEEP: usize = 200;
+
+/// Only one thread at a time changes the list.
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -85,12 +88,13 @@ pub fn list_in(dir: &Path) -> Vec<Entry> {
     read(dir).into_iter().filter(|e| e.path.exists()).collect()
 }
 
-/// Remember a snip. `saved` is where it was saved, if it was.
-pub fn add(img: &Image, saved: Option<&Path>) -> Result<(), String> {
+/// Remember a snip. `saved` is where it was saved, if it was. Returns where
+/// it is kept.
+pub fn add(img: &Image, saved: Option<&Path>) -> Result<PathBuf, String> {
     add_in(&dir(), img, saved)
 }
 
-pub fn add_in(dir: &Path, img: &Image, saved: Option<&Path>) -> Result<(), String> {
+pub fn add_in(dir: &Path, img: &Image, saved: Option<&Path>) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = match saved {
         Some(p) => p.to_path_buf(),
@@ -100,12 +104,13 @@ pub fn add_in(dir: &Path, img: &Image, saved: Option<&Path>) -> Result<(), Strin
             p
         }
     };
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut entries = read(dir);
     entries.retain(|e| e.path != path);
     entries.insert(
         0,
         Entry {
-            path,
+            path: path.clone(),
             time: chrono::Local::now().timestamp(),
             w: img.w,
             h: img.h,
@@ -118,7 +123,17 @@ pub fn add_in(dir: &Path, img: &Image, saved: Option<&Path>) -> Result<(), Strin
         }
     }
     entries.truncate(KEEP);
-    write(dir, &entries).map_err(|e| e.to_string())
+    write(dir, &entries).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Forget one snip. Its file is not touched.
+pub fn forget(path: &Path) {
+    let dir = dir();
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = read(&dir);
+    entries.retain(|e| e.path != path);
+    let _ = write(&dir, &entries);
 }
 
 /// Forget everything and delete the cached copies.

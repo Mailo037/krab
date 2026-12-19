@@ -14,6 +14,58 @@ pub struct Word {
     pub rect: RectF,
 }
 
+/// What text can be translated to: Google's language code and the name.
+pub const LANGUAGES: [(&str, &str); 33] = [
+    ("de", "German"),
+    ("en", "English"),
+    ("fr", "French"),
+    ("es", "Spanish"),
+    ("it", "Italian"),
+    ("pt", "Portuguese"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("zh-CN", "Chinese (Simplified)"),
+    ("zh-TW", "Chinese (Traditional)"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("ru", "Russian"),
+    ("tr", "Turkish"),
+    ("ar", "Arabic"),
+    ("hi", "Hindi"),
+    ("sv", "Swedish"),
+    ("da", "Danish"),
+    ("no", "Norwegian"),
+    ("fi", "Finnish"),
+    ("el", "Greek"),
+    ("he", "Hebrew"),
+    ("id", "Indonesian"),
+    ("af", "Afrikaans"),
+    ("cs", "Czech"),
+    ("sk", "Slovak"),
+    ("uk", "Ukrainian"),
+    ("ro", "Romanian"),
+    ("hu", "Hungarian"),
+    ("bg", "Bulgarian"),
+    ("ca", "Catalan"),
+    ("vi", "Vietnamese"),
+    ("th", "Thai"),
+];
+
+/// The name of a language code from [`LANGUAGES`].
+pub fn language_name(code: &str) -> &'static str {
+    LANGUAGES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map_or("German", |(_, name)| name)
+}
+
+/// A translated OCR line and its position in the selected image.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Translation {
+    pub text: String,
+    pub rect: RectF,
+}
+
 /// The words of one line of text, left to right.
 pub type Line = Vec<Word>;
 
@@ -87,6 +139,84 @@ pub fn extract_text(img: &Image) -> Result<String, String> {
         return Ok(codes.join("\n"));
     }
     Ok(lines_to_text(&recognize(img)?).trim().to_owned())
+}
+
+/// Translate the lines of text in `img` with Google Translate, keeping where
+/// each line is, so the translation can be put in its place.
+pub fn translate_lines(img: &Image, language: &str) -> Result<Vec<Translation>, String> {
+    let lines: Vec<Translation> = recognize(img)?
+        .iter()
+        .filter_map(|line| {
+            let rect = line.iter().map(|w| w.rect).reduce(|a, b| a.union(&b))?;
+            let words: Vec<&str> = line.iter().map(|w| w.text.as_str()).collect();
+            let text = words.join(" ").replace('\n', " ");
+            (!text.trim().is_empty()).then_some(Translation { text, rect })
+        })
+        .collect();
+    if lines.is_empty() {
+        return Ok(lines);
+    }
+    // All lines in one request: quicker, and they are understood together.
+    let source: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    let answer = translate_text(&source.join("\n"), language)?;
+    let translated: Vec<&str> = answer.trim_end().split('\n').collect();
+    if translated.len() != lines.len() {
+        return Err("Google Translate mixed up the lines. Try a smaller area.".into());
+    }
+    Ok(lines
+        .into_iter()
+        .zip(translated)
+        .map(|(line, text)| Translation {
+            text: text.trim().to_string(),
+            ..line
+        })
+        .collect())
+}
+
+fn translate_text(text: &str, language: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={}&dt=t",
+        crate::output::url_encode(language)
+    );
+    // The text goes through the pipe: command lines have a length limit and
+    // are visible to other programs.
+    let mut child = crate::update::curl()
+        .args(["--max-time", "20", "--data-binary", "@-", &url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Translation needs curl: {e}"))?;
+    let body = format!("q={}", crate::output::url_encode(text));
+    let sent = child
+        .stdin
+        .take()
+        .ok_or("Could not talk to curl")?
+        .write_all(body.as_bytes());
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() || sent.is_err() {
+        return Err("Could not reach Google Translate".into());
+    }
+    parse_translation(&out.stdout)
+}
+
+/// The answer is nested lists; the first holds [translated, original, ...]
+/// pieces that only need joining.
+fn parse_translation(answer: &[u8]) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(answer).map_err(|_| "Google Translate gave no usable answer")?;
+    let text: String = value[0]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part[0].as_str())
+        .collect();
+    if text.is_empty() {
+        return Err("Google Translate returned no text".into());
+    }
+    Ok(text)
 }
 
 /// OCR engines do much better on large glyphs; screen text is small.
@@ -213,6 +343,14 @@ fn parse_tsv(tsv: &str) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translations_are_joined_from_their_pieces() {
+        let answer = r#"[[["Hallo\n","Hello\n",null],["Welt","World",null]],null,"en"]"#;
+        assert_eq!(parse_translation(answer.as_bytes()).unwrap(), "Hallo\nWelt");
+        assert!(parse_translation(b"<html>").is_err());
+        assert!(parse_translation(b"[[]]").is_err());
+    }
 
     #[test]
     fn tesseract_tsv_becomes_lines_of_words() {

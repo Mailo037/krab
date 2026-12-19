@@ -15,10 +15,12 @@ pub enum Slot {
     Active,
     Record,
     Text,
+    Draw,
+    ClearDrawings,
 }
 
 /// How many shortcuts Krab offers.
-pub const SLOTS: usize = 5;
+pub const SLOTS: usize = 7;
 
 /// The registration result of every slot, in [`Slot::ALL`] order.
 pub type Statuses = [Status; SLOTS];
@@ -30,6 +32,8 @@ impl Slot {
         Slot::Active,
         Slot::Record,
         Slot::Text,
+        Slot::Draw,
+        Slot::ClearDrawings,
     ];
 
     pub fn label(self) -> &'static str {
@@ -39,6 +43,8 @@ impl Slot {
             Slot::Active => "Snip the active window",
             Slot::Record => "Record screen",
             Slot::Text => "Copy text from screen",
+            Slot::Draw => "Draw on the screen",
+            Slot::ClearDrawings => "Remove drawings from the screen",
         }
     }
 
@@ -49,6 +55,8 @@ impl Slot {
             Slot::Active => &cfg.hotkey_active,
             Slot::Record => &cfg.hotkey_record,
             Slot::Text => &cfg.hotkey_text,
+            Slot::Draw => &cfg.hotkey_draw,
+            Slot::ClearDrawings => &cfg.hotkey_clear_drawings,
         }
     }
 
@@ -59,6 +67,8 @@ impl Slot {
             Slot::Active => cfg.hotkey_active = spec,
             Slot::Record => cfg.hotkey_record = spec,
             Slot::Text => cfg.hotkey_text = spec,
+            Slot::Draw => cfg.hotkey_draw = spec,
+            Slot::ClearDrawings => cfg.hotkey_clear_drawings = spec,
         }
     }
 }

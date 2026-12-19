@@ -14,6 +14,9 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// When the background instance started, if it restarts after a crash.
+static RESTART: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn main() -> ExitCode {
     trace::init();
     platform::init_process();
@@ -103,6 +106,7 @@ fn main() -> ExitCode {
                         updated: args.updated,
                         installed: args.installed,
                         open_settings: false,
+                        draw: false,
                         exit_after: args.exit_after_ms.map(Duration::from_millis),
                     },
                 )
@@ -123,6 +127,34 @@ fn main() -> ExitCode {
                         updated: false,
                         installed: false,
                         open_settings: true,
+                        draw: false,
+                        exit_after: None,
+                    },
+                )
+            }
+        }
+        Command::Draw if !platform::DRAWS_ON_SCREEN => {
+            Err("drawing on the live screen works on Windows only".into())
+        }
+        Command::Draw => {
+            platform::allow_foreground_handoff();
+            if !args.standalone && ipc::send(&Message::Draw).is_ok() {
+                Ok(())
+            } else {
+                let cfg = Config::load();
+                let stay = cfg.run_in_background && !args.standalone;
+                run_app(
+                    cfg,
+                    Launch {
+                        daemon: stay,
+                        pending_capture: None,
+                        initial: None,
+                        output: None,
+                        quiet: true,
+                        updated: false,
+                        installed: false,
+                        open_settings: false,
+                        draw: true,
                         exit_after: None,
                     },
                 )
@@ -211,6 +243,7 @@ fn snip(args: &Args, req: Request) -> Result<(), String> {
             updated: false,
             installed: false,
             open_settings: false,
+            draw: false,
             exit_after: args.exit_after_ms.map(Duration::from_millis),
         },
     )?;
@@ -283,7 +316,7 @@ fn uninstall_app() -> Result<(), String> {
 /// new version as the background instance.
 fn run_app(cfg: Config, launch: Launch) -> Result<(), String> {
     if launch.daemon {
-        restart_after_crash();
+        restart_after_crash(cfg.restart_on_crash);
     }
     app::run(cfg, launch)?;
     match update::restart_requested() {
@@ -296,24 +329,54 @@ fn run_app(cfg: Config, launch: Launch) -> Result<(), String> {
 /// `crash.log` next to the history and start a new background instance.
 /// A crash in the first half minute is not restarted, so a Krab that cannot
 /// start does not try again and again.
-fn restart_after_crash() {
-    let started = std::time::Instant::now();
+fn restart_after_crash(enabled: bool) {
+    if enabled {
+        let _ = RESTART.set(std::time::Instant::now());
+        #[cfg(windows)]
+        catch_native_crashes();
+    }
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         write_crash_log(info);
-        if started.elapsed() > Duration::from_secs(30) {
-            if let Ok(exe) = std::env::current_exe() {
-                let mut cmd = std::process::Command::new(exe);
-                cmd.args(["--daemon", "--restarted"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                platform::hide_console(&mut cmd);
-                let _ = cmd.spawn();
-            }
-        }
+        restart_crashed();
         default(info);
     }));
+}
+
+/// Start a new background instance in place of this crashing one.
+fn restart_crashed() {
+    if RESTART
+        .get()
+        .is_none_or(|started| started.elapsed() < Duration::from_secs(30))
+    {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--daemon", "--restarted"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        platform::hide_console(&mut cmd);
+        let _ = cmd.spawn();
+    }
+}
+
+/// Windows exceptions such as access violations never become Rust panics, so
+/// the panic hook does not see them.
+#[cfg(windows)]
+fn catch_native_crashes() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    };
+    unsafe extern "system" fn handler(_info: *const EXCEPTION_POINTERS) -> i32 {
+        restart_crashed();
+        // Windows goes on with its own crash reporting.
+        EXCEPTION_CONTINUE_SEARCH
+    }
+    unsafe {
+        SetUnhandledExceptionFilter(Some(handler));
+    }
 }
 
 fn write_crash_log(info: &std::panic::PanicHookInfo) {

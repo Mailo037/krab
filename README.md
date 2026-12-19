@@ -37,7 +37,7 @@ Select, then annotate in place:
 
 ![Annotating a snip](assets/screenshot-annotate.png)
 
-Window snips highlight what you are about to capture:
+Window snips highlight what you are about to capture, and list the open windows so you can pick one by name:
 
 ![Window snip](assets/screenshot-window.png)
 
@@ -49,6 +49,10 @@ Right-click for everything else - snip the window under the pointer, copy a colo
 
 ![Right-click menu](assets/screenshot-menu.png)
 
+Draw on the live screen while you show something to others:
+
+![Drawing on the screen](assets/screenshot-draw.png)
+
 Screen recording and status feedback:
 
 ![Recording](assets/screenshot-record.png)
@@ -56,7 +60,7 @@ Screen recording and status feedback:
 
 Settings in one window - shortcuts, what happens after a snip, and the app itself:
 
-<p align="center"><img src="assets/screenshot-settings.png" alt="Settings window" width="540"></p>
+<p align="center"><img src="assets/screenshot-settings.png" alt="Settings window" width="680"></p>
 
 ## Features
 
@@ -65,6 +69,7 @@ Everything the Windows Snipping Tool does day to day, plus a few things it does 
 | | Krab |
 |---|---|
 | Rectangle, freeform, window and full-screen snips | yes |
+| Pick a window from a list, also one hidden behind others | yes (hidden ones on Windows and macOS, app icons on Windows) |
 | Window snips leave out windows lying on top of the app | yes (Windows, macOS) |
 | ...and show that app as it was when the snip started, not as it is once picked | yes - switch off in the settings |
 | Snip the active window with one shortcut | yes (`Alt+PrintScreen`, `krab --active`) |
@@ -86,21 +91,27 @@ Everything the Windows Snipping Tool does day to day, plus a few things it does 
 | Copy to clipboard | yes |
 | Save as PNG, JPEG, BMP or GIF | yes |
 | Automatic save to `Pictures/Screenshots` | yes |
+| See all snips and recordings as a grid or list: open, edit, copy or delete them | yes (tray > *Captures*, or the settings; `Ctrl` + wheel makes the pictures bigger) |
+| Edit a finished picture in a window you can move, resize and make full screen, and take new snips meanwhile; it asks before it throws changes away | yes |
+| Edit a snip again later, or pick another window or screen from that moment | beta - switch on *Full captures* in the settings |
+| Translate text in a snip, right where it stands | yes - uses Google Translate, needs `curl` |
+| Search a snip with Google Lens | yes - opens the page with the snip on the clipboard |
 | Text extraction (OCR) and QR codes | yes - see notes below |
 | Copy text from screen: select an area, its text is on the clipboard | yes (`Alt+Shift+T`, `krab --text`) |
 | Scrolling capture: one tall image of a long page | yes - Krab scrolls by itself on Windows, elsewhere you scroll |
 | Pin a snip to the screen (always on top, zoomable) | yes |
 | Upload a snip and copy the link (free, no account, to tmpfiles.org; deleted after 3 hours) | yes (`Ctrl+U`, needs `curl`) - anyone with the link can see it |
 | Recent snips in the tray menu | yes |
-| Screen recording | yes, MP4 with ffmpeg (encoded on the graphics card when possible) or GIF without |
+| Screen recording | yes, MP4 or GIF (switchable in settings or the recording bar) |
 | Sound in recordings: what the computer plays and / or the microphone | yes, MP4 only - see notes below |
 | Pause and resume a recording; mouse pointer and click highlights | yes |
 | Draw on a recording, before it starts and while it runs (the toolbars stay out of the video) | yes (Windows) |
+| Draw on the live screen without a snip or a recording, for example while sharing your screen | yes (Windows, `Alt+Shift+D`, `krab --draw`) |
 | Open the snip in another app | yes (system default app) |
 | Tray / menu bar icon and start with the system | yes |
 | Global shortcuts for snips and recording, changeable in the settings | yes (Linux: on X11) |
 | Settings window | yes |
-| Notifications: pick the corner (or the middle, top or bottom) and the size; hover to keep one, click to open the file | yes (Windows, macOS) |
+| Notifications: pick the corner (or the middle, top or bottom) and the size; hover to keep one and to edit the snip or show it in its folder, click to open it | yes (Windows, macOS) |
 | Optional border around every snip | yes |
 | Multiple monitors | yes, one overlay per monitor (one selection at a time) |
 | Command line and scripting | yes |
@@ -141,7 +152,8 @@ opens instantly. Click the icon for a snip, or open its menu for everything else
 Turn on *Start when I log in* in the settings to have it there right away.
 
 **Windows** - the shortcuts are `PrintScreen` and `Alt+Shift+S` for a snip, `Alt+PrintScreen` for the active
-window and `Alt+Shift+V` for a recording.
+window, `Alt+Shift+V` for a recording, `Alt+Shift+D` to draw on the screen and
+`Alt+Shift+C` to remove the drawings.
 Windows 11 puts new tray icons into the overflow menu (the `^` arrow); drag Krab onto the taskbar to keep it in
 sight. If Windows opens its own Snipping Tool on `PrintScreen`, the settings window offers to turn that off.
 
@@ -155,16 +167,22 @@ the *AppIndicator* extension. Shortcuts set in Krab's settings work on X11. Wayl
 register shortcuts, so there bind the `krab` command (or `krab --record`) to a key in your desktop's keyboard
 settings. Screen capture on Wayland uses PipeWire 1.0 or newer.
 
+**Translation** sends the text found in the selected area to Google Translate. Nothing is sent until you choose
+*Translate*.
+
 **Text extraction** uses the OCR engine built into Windows. On macOS and Linux it calls
 [`tesseract`](https://github.com/tesseract-ocr/tesseract) if it is installed. QR codes are decoded by Krab itself
 on every platform. In rectangle mode, click a QR code marked by four corners to copy its contents.
 Text extraction copies only decoded payloads when the selection contains QR codes. Otherwise it reads ordinary text.
 
-**Recording** writes H.264 MP4 when `ffmpeg` is on your `PATH`, and animated GIF otherwise. Krab tries the
-graphics card's encoder first (NVIDIA NVENC, Intel Quick Sync, AMD AMF, Apple VideoToolbox) and falls back to
-x264; `record_encoder = "software"` always uses x264. Sound (`record_audio`) is recorded on Windows straight
-from the system (what plays, the microphone, or both); on Linux ffmpeg reads PulseAudio / PipeWire, on macOS
-only the microphone is available. The mouse pointer appears in recordings on Windows.
+**Recording** can be switched between H.264 MP4 and animated GIF in *Settings > Recording* or right in the
+recording toolbar before starting. MP4 supports sound (`record_audio`: what the computer plays, the microphone,
+or both). Switching from GIF to MP4 automatically enables computer sound if sound was off. When `ffmpeg` is on
+your `PATH`, Krab tries the graphics card's encoder first (NVIDIA NVENC, Intel Quick Sync, AMD AMF, Apple
+VideoToolbox) and falls back to x264 (`record_encoder = "software"` always uses x264); on Windows without
+`ffmpeg`, Krab uses Windows Media Foundation natively so MP4 and sound work out of the box. On Linux ffmpeg
+reads PulseAudio / PipeWire, on macOS only the microphone is available. The mouse pointer appears in recordings
+on Windows.
 
 **Scrolling capture** turns the mouse wheel by itself on Windows and stops at the end of the page; on macOS
 and Linux, scroll the area yourself and click *Done*. Rows that do not move (sticky headers and footers)
@@ -185,6 +203,7 @@ version as soon as you are not in the middle of a snip or a recording, and tells
 
 ```text
 krab [MODE] [OPTIONS]      take a snip
+krab --draw                draw on the live screen (Windows)
 krab --daemon              run in the background (tray icon + global shortcuts)
 krab --settings            open the settings window
 
@@ -238,6 +257,7 @@ krab --text               # select a paragraph, its text is on the clipboard
 | `Alt` (tap) | colour magnifier on / off (remembered) |
 | `Ctrl` + wheel, `Ctrl` `+` / `-`, `Z` / `Shift+Z` | zoom in / out at the pointer (`Ctrl+0`: actual size) |
 | wheel, `Shift` + wheel, middle drag (while zoomed) | scroll the zoomed view |
+| `Up` `Down` `Enter`, wheel over the list (window snips) | choose a window in the list below the toolbar |
 | `Esc` | cancel |
 | right click | menu: snip this window, the whole screen, copy the colour under the pointer |
 | wheel or right click on the timer | choose the delay (1, 3, 5, 10 or 15 s) |
@@ -262,6 +282,16 @@ krab --text               # select a paragraph, its text is on the clipboard
 | `Esc` | step back (a drag in progress, text, picked markup, then selection, then close) |
 | right click | menu: copy, save, pin, copy text, hide personal data, copy colour (HEX, RGB, HSL), select the window under the pointer, zoom, undo; on markup also delete, duplicate, recolour, bring to front, send to back |
 
+| Drawing on the screen | |
+|---|---|
+| `Alt+Shift+D` | start drawing on the screen the pointer is on |
+| `Alt+Shift+D` again | keep the drawing and use the screen as usual; once more to go on drawing |
+| `Esc` or *Done* | remove the drawing and close |
+| `Alt+Shift+C` | remove every drawing, also one you kept (also in the tray menu) |
+
+Nothing freezes, and others see the drawing when you share your screen. The tools and their keys are the same as
+above, except those that need a still picture: pixelate, blur, magnifier and colour picker.
+
 | Pinned snip | |
 |---|---|
 | drag | move it |
@@ -278,6 +308,14 @@ apply immediately. The values live in `config.toml` - `krab --config` opens it, 
 to a different file.
 
 To change a shortcut, click it in the settings and press the new keys (`Esc` cancels, `Backspace` removes it).
+The button in the title bar (or `Ctrl+B`) shrinks the menu on the left to icons. To find a setting, just start
+typing (or press `Ctrl+F`). `F11` or the button next to the `x` makes the window fill the screen.
+
+**Full captures (beta)** keep all screens and all windows with every snip, even windows hidden behind others.
+Open such a snip again under *Captures* and it is as it was: move the area, change the drawing, or take a
+different window or screen. Off by default, because it also keeps private things that were on screen. All of it
+stays on your computer, uses 5 GB at most (you can change that), and goes away when you delete the snip.
+
 Each shortcut shows whether it works; if another app already uses the combination, it says so and you can pick
 another one or clear it with the `x` button.
 
@@ -287,6 +325,8 @@ hotkey_alt = "Alt+Shift+S"
 hotkey_active = "Alt+PrintScreen" # snip the active window
 hotkey_record = "Alt+Shift+V"     # start / stop a screen recording
 hotkey_text = "Alt+Shift+T"       # copy the text in an area
+hotkey_draw = "Alt+Shift+D"       # draw on the live screen (Windows)
+hotkey_clear_drawings = "Alt+Shift+C" # remove the drawings from the screen (Windows)
 run_in_background = true       # stay in the tray after the first snip
 default_mode = "rect"          # rect | freeform | window | full
 after_capture = "edit"         # "edit" = annotate in place, "copy" = copy immediately
@@ -304,8 +344,9 @@ border_width = 2
 loupe = true                   # colour magnifier while selecting (tap Alt to toggle)
 precapture_windows = true      # covered windows as they were when the snip started
 delay_seconds = 3
+record_format = "mp4"          # mp4 | gif (MP4 supports sound)
 record_fps = 30
-record_audio = "off"           # off | system | mic | both (MP4, needs ffmpeg)
+record_audio = "off"           # off | system | mic | both (MP4 only)
 record_cursor = true           # show the mouse pointer in recordings
 record_clicks = false          # highlight the pointer and its clicks
 record_encoder = "auto"        # auto = graphics card when possible | software
@@ -315,6 +356,7 @@ history = true                 # recent snips in the tray menu
 frame = false                  # put every snip on a background
 frame_colors = "#F46623, #7B2FF7"
 auto_update = true             # install new versions automatically
+hide_from_capture = false      # hide all Krab windows from screen recordings and captures
 ```
 
 ## License

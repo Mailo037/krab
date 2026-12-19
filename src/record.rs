@@ -2,9 +2,9 @@
 //!
 //! Frames are grabbed on a worker thread and streamed straight into an
 //! encoder, so memory use stays flat no matter how long the recording runs.
-//! With `ffmpeg` on the PATH the result is an H.264 MP4 - encoded on the
-//! graphics card when it can, optionally with sound; without it Krab falls
-//! back to an animated GIF, which needs no external tools.
+//! Recordings can be saved as H.264 MP4 (with optional sound, using `ffmpeg`
+//! when available or Windows Media Foundation natively on Windows) or as an
+//! animated GIF.
 
 use crate::annotate::{Annotation, Source};
 use crate::audio;
@@ -156,9 +156,34 @@ impl LiveMarkup {
     }
 }
 
+/// Container format for screen recordings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Mp4,
+    Gif,
+}
+
+impl Format {
+    pub fn parse(s: &str) -> Format {
+        if s.trim().eq_ignore_ascii_case("gif") {
+            Format::Gif
+        } else {
+            Format::Mp4
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Format::Mp4 => "mp4",
+            Format::Gif => "gif",
+        }
+    }
+}
+
 /// How to record.
 #[derive(Clone, Debug)]
 pub struct Settings {
+    pub format: Format,
     pub fps: u32,
     pub dir: PathBuf,
     /// Show the mouse pointer in the video.
@@ -388,12 +413,19 @@ fn run(
         Ok(())
     };
     let fps = s.fps.max(1);
-    let Some(enc) = choose_encoder(&s.encoder, w, h) else {
+    if s.format == Format::Gif {
         let path = unique_path(&s.dir, "Krab", "gif");
         return encode_gif(&mut grab, w, h, fps.min(12), &path, control);
-    };
+    }
 
     let path = unique_path(&s.dir, "Krab", "mp4");
+    let enc = choose_encoder(&s.encoder, w, h);
+    #[cfg(not(windows))]
+    if enc.is_none() {
+        return Err(
+            "MP4 recording needs ffmpeg (install ffmpeg or switch to GIF in Settings)".into(),
+        );
+    }
     let audio = (s.audio != audio::Source::Off)
         .then(|| audio::Capture::start(s.audio, &s.dir, control.clone()));
     let video = match &audio {
@@ -402,30 +434,58 @@ fn run(
             .join(format!(".krab-video-{}.mp4", std::process::id())),
         None => path.clone(),
     };
-    let mut result = encode_mp4(&mut grab, w, h, fps, &video, control, enc);
-    if let Err(e) = &result {
-        // A hardware encoder that fails right away: carry on in software.
-        if enc != Encoder::Software && e.frames < 2 * fps as u64 && !control.is_stopping() {
-            eprintln!("krab: {} failed ({}), using x264", enc.label(), e.msg);
-            result = encode_mp4(&mut grab, w, h, fps, &video, control, Encoder::Software);
+    let use_ffmpeg = enc.is_some();
+    let result: Result<PathBuf, String> = match enc {
+        Some(enc) => {
+            let mut r = encode_mp4(&mut grab, w, h, fps, &video, control, enc);
+            if let Err(e) = &r {
+                // A hardware encoder that fails right away: carry on in software.
+                if enc != Encoder::Software && e.frames < 2 * fps as u64 && !control.is_stopping() {
+                    eprintln!("krab: {} failed ({}), using x264", enc.label(), e.msg);
+                    r = encode_mp4(&mut grab, w, h, fps, &video, control, Encoder::Software);
+                }
+            }
+            r.map_err(|e| e.msg)
         }
-    }
+        None => {
+            #[cfg(windows)]
+            {
+                mf::encode_mp4(&mut grab, w, h, fps, &video, control)
+            }
+            #[cfg(not(windows))]
+            {
+                unreachable!()
+            }
+        }
+    };
     let tracks = audio.map(|a| a.finish()).unwrap_or_default();
     let cleanup = |tracks: &[audio::Track]| {
         for t in tracks {
             let _ = std::fs::remove_file(&t.path);
         }
     };
-    if let Err(e) = result {
+    if let Err(msg) = result {
         cleanup(&tracks);
         let _ = std::fs::remove_file(&video);
-        return Err(e.msg);
+        return Err(msg);
     }
     if video == path {
         return Ok(path);
     }
     if !tracks.is_empty() {
-        match audio::mux(&video, &tracks, &path) {
+        let muxed = if use_ffmpeg {
+            audio::mux(&video, &tracks, &path)
+        } else {
+            #[cfg(windows)]
+            {
+                mf::mux(&video, &tracks, &path)
+            }
+            #[cfg(not(windows))]
+            {
+                Err("ffmpeg unavailable".into())
+            }
+        };
+        match muxed {
             Ok(()) => {
                 cleanup(&tracks);
                 let _ = std::fs::remove_file(&video);
@@ -714,6 +774,329 @@ pub fn format_elapsed(d: Duration) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+#[cfg(windows)]
+mod mf {
+    //! Native Windows Media Foundation H.264 MP4 + AAC encoder/muxer, used
+    //! when `ffmpeg` is not installed so MP4 recordings and sound work out of
+    //! the box on Windows.
+
+    use super::{Control, FrameSource};
+    use crate::audio;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+    use windows::core::HSTRING;
+    use windows::Win32::Media::MediaFoundation::{
+        IMFAttributes, IMFMediaType, IMFSinkWriter, IMFSourceReader, MFAudioFormat_AAC,
+        MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
+        MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Audio,
+        MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
+        MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MF_MT_AAC_PAYLOAD_TYPE,
+        MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+        MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    struct Session {
+        com: bool,
+        mf: bool,
+    }
+
+    impl Session {
+        unsafe fn start() -> Result<Session, String> {
+            let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| {
+                if com {
+                    CoUninitialize();
+                }
+                e.message()
+            })?;
+            Ok(Session { com, mf: true })
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            unsafe {
+                if self.mf {
+                    let _ = MFShutdown();
+                }
+                if self.com {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    fn pack_u64(hi: u32, lo: u32) -> u64 {
+        ((hi as u64) << 32) | (lo as u64)
+    }
+
+    unsafe fn make_writer(
+        path: &Path,
+        w: u32,
+        h: u32,
+        fps: u32,
+        hw: bool,
+    ) -> Result<(IMFSinkWriter, u32), String> {
+        let e = |err: windows::core::Error| err.message();
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 1).map_err(e)?;
+        let attrs = attrs.ok_or("MFCreateAttributes returned null")?;
+        attrs
+            .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(hw))
+            .map_err(e)?;
+        let url = HSTRING::from(path.as_os_str());
+        let writer = MFCreateSinkWriterFromURL(&url, None, Some(&attrs)).map_err(e)?;
+
+        let bitrate = ((w as u64 * h as u64 * fps as u64) / 10).clamp(1_000_000, 20_000_000) as u32;
+        let out_type: IMFMediaType = MFCreateMediaType().map_err(e)?;
+        out_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(e)?;
+        out_type
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+            .map_err(e)?;
+        out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate).map_err(e)?;
+        out_type
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+            .map_err(e)?;
+        out_type
+            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(w, h))
+            .map_err(e)?;
+        out_type
+            .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+            .map_err(e)?;
+        out_type
+            .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+            .map_err(e)?;
+        let stream = writer.AddStream(&out_type).map_err(e)?;
+
+        let in_type: IMFMediaType = MFCreateMediaType().map_err(e)?;
+        in_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(e)?;
+        in_type
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(e)?;
+        in_type
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+            .map_err(e)?;
+        in_type
+            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(w, h))
+            .map_err(e)?;
+        in_type
+            .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+            .map_err(e)?;
+        in_type
+            .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+            .map_err(e)?;
+        in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, w * 4).map_err(e)?;
+        writer
+            .SetInputMediaType(stream, &in_type, None)
+            .map_err(e)?;
+        writer.BeginWriting().map_err(e)?;
+        Ok((writer, stream))
+    }
+
+    /// Encode raw `0xFFRRGGBB` frames into an H.264 MP4 via Media Foundation.
+    pub fn encode_mp4(
+        grab: FrameSource,
+        w: u32,
+        h: u32,
+        fps: u32,
+        path: &Path,
+        control: &Control,
+    ) -> Result<PathBuf, String> {
+        unsafe {
+            let _session = Session::start()?;
+            let e = |err: windows::core::Error| err.message();
+            let (writer, stream) = match make_writer(path, w, h, fps, true) {
+                Ok(ok) => ok,
+                Err(_) => make_writer(path, w, h, fps, false)?,
+            };
+
+            let frame_time = Duration::from_secs_f64(1.0 / fps as f64);
+            let frame_bytes = (w * h * 4) as usize;
+            let t0 = control.elapsed();
+            let clock = || control.elapsed().saturating_sub(t0);
+            let mut frame = Vec::new();
+            let mut written: u64 = 0;
+
+            while !control.is_stopping() {
+                if control.is_paused() {
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                grab(&mut frame)?;
+                if frame.len() * 4 != frame_bytes {
+                    return Err("unexpected frame buffer size".into());
+                }
+                let due = (clock().as_secs_f64() * fps as f64) as u64 + 1;
+                let copies = due.saturating_sub(written).clamp(1, fps as u64);
+                let pts = (written * 10_000_000 / fps as u64) as i64;
+                let dur = (copies * 10_000_000 / fps as u64).max(1) as i64;
+
+                let buf = MFCreateMemoryBuffer(frame_bytes as u32).map_err(e)?;
+                let mut dst = std::ptr::null_mut();
+                buf.Lock(&mut dst, None, None).map_err(e)?;
+                let src: &[u8] = bytemuck::cast_slice(&frame);
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst, frame_bytes);
+                buf.Unlock().map_err(e)?;
+                buf.SetCurrentLength(frame_bytes as u32).map_err(e)?;
+
+                let sample = MFCreateSample().map_err(e)?;
+                sample.AddBuffer(&buf).map_err(e)?;
+                sample.SetSampleTime(pts).map_err(e)?;
+                sample.SetSampleDuration(dur).map_err(e)?;
+                writer.WriteSample(stream, &sample).map_err(e)?;
+                written += copies;
+
+                let next = frame_time * written as u32;
+                if let Some(wait) = next.checked_sub(clock()) {
+                    std::thread::sleep(wait);
+                }
+            }
+            if written == 0 {
+                return Err("no frames were recorded".into());
+            }
+            writer.Finalize().map_err(e)?;
+            Ok(path.to_path_buf())
+        }
+    }
+
+    /// Copy the H.264 stream from `video` and encode mixed `tracks` as AAC into `out`.
+    pub fn mux(video: &Path, tracks: &[audio::Track], out: &Path) -> Result<(), String> {
+        let pcm = audio::mix_wav_tracks_to_pcm16_48k(tracks)?;
+        if pcm.is_empty() {
+            return Err("empty audio".into());
+        }
+        unsafe {
+            let _session = Session::start()?;
+            let e = |err: windows::core::Error| err.message();
+            let src_url = HSTRING::from(video.as_os_str());
+            let reader: IMFSourceReader = MFCreateSourceReaderFromURL(&src_url, None).map_err(e)?;
+            let vid_stream_id = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let vid_type = reader.GetNativeMediaType(vid_stream_id, 0).map_err(e)?;
+
+            let out_url = HSTRING::from(out.as_os_str());
+            let writer = MFCreateSinkWriterFromURL(&out_url, None, None).map_err(e)?;
+            let out_vid = writer.AddStream(&vid_type).map_err(e)?;
+            writer
+                .SetInputMediaType(out_vid, &vid_type, None)
+                .map_err(e)?;
+
+            let aac_type: IMFMediaType = MFCreateMediaType().map_err(e)?;
+            aac_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+                .map_err(e)?;
+            aac_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)
+                .map_err(e)?;
+            aac_type
+                .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+                .map_err(e)?;
+            aac_type
+                .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::MIX_RATE)
+                .map_err(e)?;
+            aac_type
+                .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)
+                .map_err(e)?;
+            aac_type
+                .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 20_000)
+                .map_err(e)?;
+            aac_type.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0).map_err(e)?;
+            let out_aud = writer.AddStream(&aac_type).map_err(e)?;
+
+            let pcm_type: IMFMediaType = MFCreateMediaType().map_err(e)?;
+            pcm_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+                .map_err(e)?;
+            pcm_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
+                .map_err(e)?;
+            pcm_type
+                .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+                .map_err(e)?;
+            pcm_type
+                .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::MIX_RATE)
+                .map_err(e)?;
+            pcm_type
+                .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)
+                .map_err(e)?;
+            pcm_type
+                .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)
+                .map_err(e)?;
+            pcm_type
+                .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio::MIX_RATE * 4)
+                .map_err(e)?;
+            writer
+                .SetInputMediaType(out_aud, &pcm_type, None)
+                .map_err(e)?;
+            writer.BeginWriting().map_err(e)?;
+
+            let mut max_vid_end: i64 = 0;
+            loop {
+                let mut flags = 0u32;
+                let mut sample = None;
+                reader
+                    .ReadSample(
+                        vid_stream_id,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        None,
+                        Some(&mut sample),
+                    )
+                    .map_err(e)?;
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    break;
+                }
+                if let Some(sample) = sample {
+                    if let (Ok(ts), Ok(dur)) = (sample.GetSampleTime(), sample.GetSampleDuration())
+                    {
+                        max_vid_end = max_vid_end.max(ts + dur);
+                    }
+                    writer.WriteSample(out_vid, &sample).map_err(e)?;
+                }
+            }
+
+            let total_frames = pcm.len() / 2;
+            let mut written_frames = 0usize;
+            const CHUNK_FRAMES: usize = 1024;
+            while written_frames < total_frames {
+                let pts = (written_frames as i64 * 10_000_000) / audio::MIX_RATE as i64;
+                if max_vid_end > 0 && pts >= max_vid_end {
+                    break;
+                }
+                let n = (total_frames - written_frames).min(CHUNK_FRAMES);
+                let dur = (n as i64 * 10_000_000) / audio::MIX_RATE as i64;
+                let slice = &pcm[written_frames * 2..(written_frames + n) * 2];
+                let bytes: &[u8] = bytemuck::cast_slice(slice);
+
+                let buf = MFCreateMemoryBuffer(bytes.len() as u32).map_err(e)?;
+                let mut dst = std::ptr::null_mut();
+                buf.Lock(&mut dst, None, None).map_err(e)?;
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                buf.Unlock().map_err(e)?;
+                buf.SetCurrentLength(bytes.len() as u32).map_err(e)?;
+
+                let sample = MFCreateSample().map_err(e)?;
+                sample.AddBuffer(&buf).map_err(e)?;
+                sample.SetSampleTime(pts).map_err(e)?;
+                sample.SetSampleDuration(dur.max(1)).map_err(e)?;
+                writer.WriteSample(out_aud, &sample).map_err(e)?;
+                written_frames += n;
+            }
+            writer.Finalize().map_err(e)?;
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,6 +1243,134 @@ mod tests {
         assert_eq!(frame[(12 * w + 12) as usize], 0xFFFF_0000);
         assert_eq!(frame[(2 * w + 2) as usize], 0xFF00_0000);
         assert!(frame.iter().all(|p| p >> 24 == 0xFF), "frames stay opaque");
+    }
+
+    #[test]
+    fn format_names_roundtrip() {
+        for f in [Format::Mp4, Format::Gif] {
+            assert_eq!(Format::parse(f.as_str()), f);
+        }
+        assert_eq!(Format::parse("GIF"), Format::Gif);
+        assert_eq!(Format::parse("mp4"), Format::Mp4);
+        assert_eq!(Format::parse("unknown"), Format::Mp4);
+    }
+
+    #[test]
+    fn ffmpeg_mp4_muxes_audio_track() {
+        if !ffmpeg_available() {
+            eprintln!("skipped: ffmpeg is not installed");
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let vid = dir.join(format!("krab-mux-vid-{pid}.mp4"));
+        let wav = dir.join(format!("krab-mux-aud-{pid}.wav"));
+        let out = dir.join(format!("krab-mux-out-{pid}.mp4"));
+        let mut src = synthetic(128, 96);
+        encode_mp4(
+            &mut src,
+            128,
+            96,
+            30,
+            &vid,
+            &stop_after(500),
+            Encoder::Software,
+        )
+        .map_err(|e| e.msg)
+        .unwrap();
+        let mut w = audio::WavWriter::create(&wav, 3, 2, 48_000, 32).unwrap();
+        for i in 0..24_000u32 {
+            let s = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.25;
+            w.write(&s.to_le_bytes()).unwrap();
+            w.write(&s.to_le_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        let track = audio::Track {
+            path: wav.clone(),
+            cuts: Vec::new(),
+        };
+        audio::mux(&vid, &[track], &out).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        let _ = std::fs::remove_file(&vid);
+        let _ = std::fs::remove_file(&wav);
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(&bytes[4..8], b"ftyp");
+        assert!(bytes.windows(4).any(|w| w == b"moov"));
+        assert!(bytes.windows(4).any(|w| w == b"mp4a"), "missing AAC track");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mf_mp4_recording_produces_a_playable_file_with_audio() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let vid = dir.join(format!("krab-mf-vid-{pid}.mp4"));
+        let wav = dir.join(format!("krab-mf-aud-{pid}.wav"));
+        let out = dir.join(format!("krab-mf-out-{pid}.mp4"));
+        let (w, h) = (128u32, 96u32);
+        let mut src = |frame: &mut Vec<u32>| -> Result<(), String> {
+            frame.clear();
+            // Top half red, bottom half blue to verify orientation.
+            for y in 0..h {
+                let px = if y < h / 2 { 0xFFFF_0000 } else { 0xFF00_00FF };
+                frame.extend(std::iter::repeat_n(px, w as usize));
+            }
+            Ok(())
+        };
+        if let Err(e) = mf::encode_mp4(&mut src, w, h, 30, &vid, &stop_after(500)) {
+            eprintln!("skipped: Media Foundation unavailable here ({e})");
+            let _ = std::fs::remove_file(&vid);
+            return;
+        }
+        let mut writer = audio::WavWriter::create(&wav, 3, 2, 48_000, 32).unwrap();
+        for i in 0..24_000u32 {
+            let s = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.25;
+            writer.write(&s.to_le_bytes()).unwrap();
+            writer.write(&s.to_le_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        let track = audio::Track {
+            path: wav.clone(),
+            cuts: Vec::new(),
+        };
+        mf::mux(&vid, &[track], &out).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[4..8], b"ftyp", "not an MP4 container");
+        assert!(bytes.windows(4).any(|w| w == b"moov"));
+        assert!(
+            bytes.windows(4).any(|w| w == b"avc1"),
+            "missing H.264 track"
+        );
+        assert!(bytes.windows(4).any(|w| w == b"mp4a"), "missing AAC track");
+
+        // When ffmpeg is available, verify frame 0 is right-side-up (top red, bottom blue).
+        if ffmpeg_available() {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&out)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+            platform::hide_console(&mut cmd);
+            let decoded = cmd.output().unwrap();
+            assert!(decoded.status.success());
+            let rgb = &decoded.stdout;
+            assert_eq!(rgb.len(), (w * h * 3) as usize);
+            let top = &rgb[((10 * w + w / 2) * 3) as usize..];
+            let bot = &rgb[(((h - 10) * w + w / 2) * 3) as usize..];
+            assert!(
+                top[0] > 180 && top[2] < 80,
+                "top pixel should be red: {:?}",
+                &top[..3]
+            );
+            assert!(
+                bot[2] > 180 && bot[0] < 80,
+                "bottom pixel should be blue: {:?}",
+                &bot[..3]
+            );
+        }
+
+        let _ = std::fs::remove_file(&vid);
+        let _ = std::fs::remove_file(&wav);
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

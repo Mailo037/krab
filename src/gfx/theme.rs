@@ -39,7 +39,5 @@ pub const WIDTHS: [f32; 3] = [2.5, 4.5, 8.0];
 pub const BTN: f32 = 34.0;
 pub const BTN_GAP: f32 = 2.0;
 pub const BAR_PAD: f32 = 5.0;
-pub const BAR_RADIUS: f32 = 11.0;
-pub const BTN_RADIUS: f32 = 7.0;
 pub const ICON_SIZE: f32 = 20.0;
 pub const FONT: f32 = 12.5;

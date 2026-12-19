@@ -338,19 +338,45 @@ fn desktop() -> (Vec<u32>, Vec<WinInfo>) {
     let report = report_window(&mut c, &f);
     let editor = editor_window(&mut c, &f);
     let bar = taskbar(&mut c, &f);
-    let info = |rect: RectF, title: &str| WinInfo {
+    let info = |id: u64, rect: RectF, title: &str| WinInfo {
         rect: RectF::new(rect.x * K, rect.y * K, rect.w * K, rect.h * K).round(),
         title: title.into(),
-        id: 0,
+        id,
     };
     (
         px,
         vec![
-            info(bar, "taskbar"),
-            info(editor, "editor"),
-            info(report, "report"),
+            info(1, bar, ""),
+            info(2, editor, "main.rs - krab"),
+            info(3, report, "Quarterly report"),
+            // Behind the others.
+            info(4, report, "Holiday photos"),
+            info(5, editor, "Inbox - Mail"),
         ],
     )
+}
+
+/// The icons of the made-up apps.
+fn app_icon(id: u64) -> Option<krab::capture::WindowImage> {
+    let (color, letter) = match id {
+        2 => (0x8B5CF6, "<>"),
+        3 => (0x3B82F6, "R"),
+        4 => (0xF59E0B, "P"),
+        5 => (0x10B981, "M"),
+        _ => return None,
+    };
+    let side = 48;
+    let mut px = vec![0u32; (side * side) as usize];
+    let mut c = Canvas::new(&mut px, side, side);
+    c.fill_rrect(RectF::new(1.0, 1.0, 46.0, 46.0), 12.0, Color::hex(color));
+    fonts()
+        .bold
+        .draw_centered(&mut c, letter, 24.0, 24.0, 30.0, Color::WHITE);
+    Some(krab::capture::WindowImage {
+        w: side,
+        h: side,
+        px,
+    })
 }
 
 fn overlay(px: &[u32], windows: &[WinInfo], mode: Mode, kind: Kind) -> Overlay {
@@ -366,7 +392,10 @@ fn overlay(px: &[u32], windows: &[WinInfo], mode: Mode, kind: Kind) -> Overlay {
     Overlay::new(
         shot,
         windows,
-        Options::default(),
+        Options {
+            window_icon: Some(app_icon),
+            ..Options::default()
+        },
         Shared {
             mode,
             kind,
@@ -456,7 +485,12 @@ fn scene_annotate(px: &[u32], windows: &[WinInfo]) -> (Vec<u32>, krab::output::I
 /// Window snip: hovering highlights the window under the pointer.
 fn scene_modes(px: &[u32], windows: &[WinInfo]) -> Vec<u32> {
     let mut o = overlay(px, windows, Mode::Window, Kind::Snip);
-    mv(&mut o, 940.0, 450.0);
+    render(&mut o);
+    // The icons load in the background.
+    std::thread::sleep(Duration::from_millis(300));
+    o.tick();
+    // The first entry of the list.
+    mv(&mut o, LW / 2.0, 86.0);
     render(&mut o)
 }
 
@@ -495,24 +529,54 @@ fn scene_record(px: &[u32], windows: &[WinInfo]) -> Vec<u32> {
     render(&mut o)
 }
 
+/// Drawing on the live screen: the markup layer over the desktop.
+fn scene_draw(px: &[u32]) -> Vec<u32> {
+    let mut o = Overlay::sketch(W, H, K, krab::gfx::theme::PALETTE[0]);
+    o.set_drawing(true);
+    o.activate(Btn::Tool(Tool::Ellipse));
+    drag(&mut o, (735.0, 225.0), (1165.0, 400.0));
+    o.activate(Btn::Tool(Tool::Arrow));
+    drag(&mut o, (560.0, 560.0), (745.0, 395.0));
+    o.activate(Btn::Tool(Tool::Text));
+    drag(&mut o, (470.0, 570.0), (470.0, 570.0));
+    o.text_input("Look here");
+    o.key(Key::Enter);
+    o.activate(Btn::Tool(Tool::Pen));
+    mv(&mut o, 640.0, 300.0);
+    let layer = render(&mut o);
+    // Premultiplied pixels over the desktop, as Windows shows them.
+    let part = |p: u32, i: u32| p >> (8 * i) & 0xFF;
+    px.iter()
+        .zip(&layer)
+        .map(|(&below, &top)| {
+            let rest = 255 - part(top, 3);
+            (0..3).fold(0xFF00_0000, |out, i| {
+                let v = part(top, i) + part(below, i) * rest / 255;
+                out | v.min(255) << (8 * i)
+            })
+        })
+        .collect()
+}
+
 fn draw_hud(c: &mut Canvas, hud: &Hud, x: f32, y: f32, scale: f32, hovered: bool) -> (f32, f32) {
     let (lw, lh) = hud.size();
     let (w, h) = ((lw * scale).round() as u32, (lh * scale).round() as u32);
     let mut buf = vec![0u32; (w * h) as usize];
     hud.render(&mut buf, w, h, scale, hovered);
     let dst = RectF::new(x, y, w as f32, h as f32);
-    c.shadow(dst, 9.0 * scale, 22.0 * scale, 0.6);
-    c.draw_image(&buf, w, h, dst, 9.0 * scale);
+    let radius = hud.radius() * scale;
+    c.shadow(dst, radius, 22.0 * scale, 0.6);
+    c.draw_image(&buf, w, h, dst, radius);
     (w as f32, h as f32)
 }
 
 /// The three status surfaces on a strip of wallpaper.
 fn scene_huds(snip: &krab::output::Image) -> (Vec<u32>, u32, u32) {
-    let (w, h) = (1800u32, 330u32);
+    let (w, h) = (1800u32, 490u32);
     let s = 1.8;
     let mut px = vec![0xFF00_0000u32; (w * h) as usize];
     let mut c = Canvas::new(&mut px, w, h);
-    wallpaper(&mut c, w as f32, h as f32 * 3.0);
+    wallpaper(&mut c, w as f32, h as f32 * 2.0);
     let f = fonts();
     let caption = |c: &mut Canvas, text: &str, cx: f32| {
         let tw = f.semi.measure(text, 22.0);
@@ -520,7 +584,7 @@ fn scene_huds(snip: &krab::output::Image) -> (Vec<u32>, u32, u32) {
             c,
             text,
             cx - tw / 2.0,
-            286.0,
+            440.0,
             22.0,
             Color::rgba(255, 255, 255, 215),
         );
@@ -529,12 +593,13 @@ fn scene_huds(snip: &krab::output::Image) -> (Vec<u32>, u32, u32) {
     let toast = Hud::toast(
         "Copied to clipboard".into(),
         "Saved to Screenshots - click to open".into(),
-        Some(hud::thumbnail(snip, 320, 220)),
+        Some(hud::thumbnail(snip, 600, 450)),
         None,
         hud::ToastSize::Medium,
     );
     let countdown = Hud::Countdown {
         deadline: Instant::now() + Duration::from_millis(2600),
+        total: Duration::from_secs(3),
     };
     let recording = Hud::Recording {
         control: std::sync::Arc::new(krab::record::Control::started_at(
@@ -552,7 +617,7 @@ fn scene_huds(snip: &krab::output::Image) -> (Vec<u32>, u32, u32) {
         recording.size().0 * s,
     ];
     let mut x = (w as f32 - widths.iter().sum::<f32>() - 2.0 * gap) / 2.0;
-    let row_mid = 140.0;
+    let row_mid = 215.0;
     for (hud, label) in [
         (&toast, "Instant confirmation"),
         (&countdown, "Delayed snips"),
@@ -682,6 +747,8 @@ fn scene_settings() -> (Vec<u32>, u32, u32) {
             Status::Active,
             Status::Active,
             Status::Active,
+            Status::Active,
+            Status::Active,
         ],
         true,
         false,
@@ -764,6 +831,7 @@ fn main() {
         W,
         H,
     );
+    save("assets/screenshot-draw.png", &scene_draw(&px), W, H);
     let (huds, hw, hh) = scene_huds(&snip);
     save("assets/screenshot-status.png", &huds, hw, hh);
     save(

@@ -85,6 +85,17 @@ pub fn grab_window(id: u64) -> Option<WindowImage> {
     (img.w > 0 && img.h > 0 && img.px.len() == (img.w * img.h) as usize && drawn).then_some(img)
 }
 
+/// Looks up the icon of a window's app (see [`window_icon`]).
+pub type IconLoader = fn(u64) -> Option<WindowImage>;
+
+/// The icon of the app window `id` belongs to. `None` when the platform does
+/// not tell.
+pub fn window_icon(id: u64) -> Option<WindowImage> {
+    platform::window_icon(id)
+        .filter(|i| i.w > 0 && i.h > 0 && i.px.len() == (i.w * i.h) as usize)
+        .filter(|i| i.px.iter().any(|p| p >> 24 != 0))
+}
+
 pub struct Capture {
     pub shots: Vec<Shot>,
     /// Top-most first.
@@ -102,7 +113,14 @@ impl Capture {
     /// capturing thread right after the capture, before the overlay exists
     /// and takes the focus.
     pub fn precapture(mut self) -> Self {
-        self.precaptured = WindowCache::start(&self);
+        self.precaptured = WindowCache::start(&self, false);
+        self
+    }
+
+    /// Like [`Capture::precapture`], but for every window that is open, also
+    /// those hidden behind others, to keep them all (see `full`).
+    pub fn precapture_all(mut self) -> Self {
+        self.precaptured = WindowCache::start(&self, true);
         self
     }
 }
@@ -141,6 +159,9 @@ pub type WindowGrabber = fn(u64) -> Option<WindowImage>;
 const PRECAPTURE_MAX: usize = 12;
 /// ...holding at most this many times the pixels of all monitors together.
 const PRECAPTURE_BUDGET: i64 = 3;
+/// The same two limits when all windows are kept.
+const KEEP_MAX: usize = 40;
+const KEEP_BUDGET: i64 = 8;
 /// How long a pick waits for a window that is still being rendered before
 /// rendering it again by itself.
 const PRECAPTURE_WAIT: Duration = Duration::from_millis(1000);
@@ -181,11 +202,11 @@ impl WindowCache {
     /// Start rendering the windows of `cap` that might be picked. `None`
     /// when there are none, or the platform cannot render windows by
     /// themselves.
-    pub fn start(cap: &Capture) -> Option<WindowCache> {
+    pub fn start(cap: &Capture, all: bool) -> Option<WindowCache> {
         if !platform::RENDERS_WINDOWS {
             return None;
         }
-        let ids = precapture_order(cap);
+        let ids = precapture_order(cap, all);
         (!ids.is_empty()).then(|| Self::with_grabber(ids, grab_window))
     }
 
@@ -209,6 +230,39 @@ impl WindowCache {
             }
         }
         cache
+    }
+
+    /// Windows that were rendered before.
+    pub fn ready(images: HashMap<u64, Arc<WindowImage>>) -> WindowCache {
+        WindowCache(Arc::new(CacheInner {
+            state: Mutex::new(CacheState {
+                done: images.into_iter().map(|(id, i)| (id, Some(i))).collect(),
+                ..CacheState::default()
+            }),
+            ready: Condvar::new(),
+        }))
+    }
+
+    /// Every window, once the last one is rendered (or a hung one has taken
+    /// long enough).
+    pub fn all(&self) -> HashMap<u64, Arc<WindowImage>> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let Ok(mut st) = self.0.state.lock() else {
+            return HashMap::new();
+        };
+        while !st.queue.is_empty() || st.busy.is_some() {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            st = match self.0.ready.wait_timeout(st, left) {
+                Ok((st, _)) => st,
+                Err(_) => return HashMap::new(),
+            };
+        }
+        st.done
+            .iter()
+            .filter_map(|(id, img)| Some((*id, img.clone()?)))
+            .collect()
     }
 
     /// Window `id` as it was rendered in advance. Waits while it is still
@@ -274,8 +328,9 @@ fn precapture(inner: &Arc<CacheInner>, grab: WindowGrabber) {
 /// active-window snip or else the one under the pointer first, then top-most
 /// first. Only covered windows count - an uncovered one is
 /// taken from the screen as captured - and only those that show on a
-/// monitor somewhere, so that they can be picked at all.
-fn precapture_order(cap: &Capture) -> Vec<u64> {
+/// monitor somewhere, so that they can be picked at all. With `all`, the
+/// ones hidden completely follow after those.
+fn precapture_order(cap: &Capture, all: bool) -> Vec<u64> {
     let k = cap
         .shots
         .iter()
@@ -288,7 +343,12 @@ fn precapture_order(cap: &Capture) -> Vec<u64> {
         .map(|s| (16.0 * s.scale / s.px_per_unit()).ceil() as i32)
         .max()
         .unwrap_or(16);
-    let mut budget = PRECAPTURE_BUDGET
+    let (max, times) = if all {
+        (KEEP_MAX, KEEP_BUDGET)
+    } else {
+        (PRECAPTURE_MAX, PRECAPTURE_BUDGET)
+    };
+    let mut budget = times
         * cap
             .shots
             .iter()
@@ -307,9 +367,14 @@ fn precapture_order(cap: &Capture) -> Vec<u64> {
         order.retain(|j| *j != i);
         order.insert(0, i);
     }
+    let hidden = |i: usize| !shows_somewhere(wins[i].rect, &cap.shots, &wins[..i]);
+    if all {
+        // Stable: otherwise the order stays.
+        order.sort_by_cached_key(|i| hidden(*i));
+    }
     let mut ids = Vec::new();
     for i in order {
-        if ids.len() >= PRECAPTURE_MAX {
+        if ids.len() >= max {
             break;
         }
         let r = wins[i].rect;
@@ -317,7 +382,7 @@ fn precapture_order(cap: &Capture) -> Vec<u64> {
         let covered = above
             .iter()
             .any(|a| !a.rect.inflate(shadow).intersect(&r).is_empty());
-        if !covered || !shows_somewhere(r, &cap.shots, above) {
+        if !covered || (hidden(i) && !(all && on_a_monitor(r, &cap.shots))) {
             continue;
         }
         let px = (r.area() as f32 * k * k) as i64;
@@ -330,8 +395,12 @@ fn precapture_order(cap: &Capture) -> Vec<u64> {
     ids
 }
 
+fn on_a_monitor(r: RectI, shots: &[Shot]) -> bool {
+    shots.iter().any(|s| !r.intersect(&s.native).is_empty())
+}
+
 /// Whether part of `r` lies on a monitor and is not hidden by `above`.
-fn shows_somewhere(r: RectI, shots: &[Shot], above: &[WinInfo]) -> bool {
+pub(crate) fn shows_somewhere(r: RectI, shots: &[Shot], above: &[WinInfo]) -> bool {
     let mut parts: Vec<RectI> = shots
         .iter()
         .map(|s| r.intersect(&s.native))
@@ -436,14 +505,16 @@ mod tests {
             ],
             Some((5, 5)),
         );
-        assert_eq!(precapture_order(&cap), vec![7, 2, 5]);
+        assert_eq!(precapture_order(&cap, false), vec![7, 2, 5]);
+        // Keeping everything also takes the hidden ones, after the others.
+        assert_eq!(precapture_order(&cap, true), vec![7, 2, 5, 3]);
 
         // Snipping the active window: that one comes first instead.
         let cap = Capture {
             active: Some(5),
             ..cap
         };
-        assert_eq!(precapture_order(&cap), vec![5, 2, 7]);
+        assert_eq!(precapture_order(&cap, false), vec![5, 2, 7]);
     }
 
     #[test]
@@ -454,7 +525,10 @@ mod tests {
             .map(|i| win(i + 1, 20 * i as i32, 0, 900, 800))
             .collect();
         // Three of them hold three monitors' worth of pixels.
-        assert_eq!(precapture_order(&desktop(windows, None)), vec![2, 3, 4]);
+        assert_eq!(
+            precapture_order(&desktop(windows, None), false),
+            vec![2, 3, 4]
+        );
     }
 
     static RENDERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

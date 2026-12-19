@@ -142,9 +142,54 @@ pub fn capture_window(_id: u64) -> Option<WindowImage> {
     None
 }
 
+/// Not available here: the list of windows shows a plain icon.
+pub fn window_icon(_id: u64) -> Option<WindowImage> {
+    None
+}
+
 pub struct Grabber {
     monitor: Monitor,
     local: RectI,
+}
+
+/// Move a file to the trash.
+pub fn trash(path: &std::path::Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut cmd;
+    if cfg!(target_os = "macos") {
+        cmd = Command::new("osascript");
+        cmd.args(["-e", "on run argv"])
+            .args([
+                "-e",
+                "tell application \"Finder\" to delete (POSIX file (item 1 of argv) as alias)",
+            ])
+            .args(["-e", "end run"]);
+    } else {
+        cmd = Command::new("gio");
+        cmd.arg("trash");
+    }
+    let done = cmd
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match done {
+        Ok(s) if s.success() => Ok(()),
+        _ => Err("It could not be moved to the trash".into()),
+    }
+}
+
+/// Show a file in its folder.
+pub fn reveal(path: &std::path::Path) {
+    if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    } else if let Some(dir) = path.parent() {
+        let _ = open::that_detached(dir);
+    }
 }
 
 /// No system-wide switch is read here: fades are always on.
@@ -213,6 +258,12 @@ pub fn print_screen_opens_snipping_tool() -> bool {
 pub fn disable_snipping_tool_on_print_screen() -> std::io::Result<()> {
     Ok(())
 }
+
+/// Whether there can be a [`LayerSurface`], so markup over the live screen.
+pub const DRAWS_ON_SCREEN: bool = false;
+
+/// Whether windows can be excluded from screen recordings and captures.
+pub const HIDES_FROM_CAPTURE: bool = cfg!(target_os = "macos");
 
 /// Per-pixel transparent windows are only implemented on Windows; elsewhere
 /// recordings simply offer no live markup.

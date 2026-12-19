@@ -85,9 +85,26 @@ pub enum Icon {
     ToBack,
     /// Send the snip away (upload): an arrow leaving a tray.
     Upload,
+    Keyboard,
+    Bell,
+    Sliders,
+    /// Show or hide the navigation.
+    Sidebar,
+    /// Full screen on and off.
+    Expand,
+    Shrink,
+    Search,
+    Grid,
+    List,
+    /// Several screens and windows on top of each other.
+    Layers,
+    Back,
+    Sound,
+    SoundOff,
+    Mic,
 }
 
-const COUNT: usize = Icon::Upload as usize + 1;
+const COUNT: usize = Icon::Mic as usize + 1;
 
 /// (stroked geometry, filled geometry)
 pub fn source(icon: Icon) -> (&'static str, &'static str) {
@@ -141,6 +158,41 @@ pub fn source(icon: Icon) -> (&'static str, &'static str) {
         ),
         Icon::External => (
             "P 3.2 18 13.5 18 20 4 20 4 6 10.5 6 P 2.4 14.5 4 20 4 20 9.5 M19.2 4.8 L11 13",
+            "",
+        ),
+        Icon::Keyboard => (
+            "R 2.8 6 18.4 12.4 3.4 M8.8 14.8 L15.2 14.8",
+            "O 7.2 10.2 1.05 O 10.4 10.2 1.05 O 13.6 10.2 1.05 O 16.8 10.2 1.05",
+        ),
+        Icon::Bell => (
+            "M6 16.5 C7.2 15 7.2 13.2 7.2 10.6 C7.2 7.2 9.2 4.6 12 4.6 C14.8 4.6 16.8 7.2 16.8 10.6 C16.8 13.2 16.8 15 18 16.5 Z M10.4 19.8 C11.3 20.5 12.7 20.5 13.6 19.8",
+            "",
+        ),
+        Icon::Sliders => ("M4 8 L11.4 8 M16.8 8 L20 8 O 14.1 8 2.6 M4 16 L7.2 16 M12.6 16 L20 16 O 9.9 16 2.6", ""),
+        Icon::Search => ("O 10.8 10.8 6.3 M15.5 15.5 L19.8 19.8", ""),
+        Icon::Grid => (
+            "R 4 4 6.6 6.6 2.2 R 13.4 4 6.6 6.6 2.2 R 4 13.4 6.6 6.6 2.2 R 13.4 13.4 6.6 6.6 2.2",
+            "",
+        ),
+        Icon::List => (
+            "M9.5 6.5 L20 6.5 M9.5 12 L20 12 M9.5 17.5 L20 17.5",
+            "O 5 6.5 1.3 O 5 12 1.3 O 5 17.5 1.3",
+        ),
+        Icon::Layers => (
+            "G 2 12 3.8 20.5 8.4 12 13 3.5 8.4 P 2 3.5 12.6 12 17.2 20.5 12.6 \
+             P 2 3.5 16.4 12 21 20.5 16.4",
+            "",
+        ),
+        Icon::Back => ("P 1.6 14.5 6.5 9 12 14.5 17.5", ""),
+        Icon::Sidebar => ("R 3.5 5 17 14 3.6 M9.5 5 L9.5 19", ""),
+        Icon::Expand => (
+            "P 1.6 13.8 4.5 19.5 4.5 19.5 10.2 M19 5 L14 10 \
+             P 1.6 10.2 19.5 4.5 19.5 4.5 13.8 M5 19 L10 14",
+            "",
+        ),
+        Icon::Shrink => (
+            "P 1.6 14 4.8 14 10 19.2 10 M14.5 9.5 L19.5 4.5 \
+             P 1.6 10 19.2 10 14 4.8 14 M9.5 14.5 L4.5 19.5",
             "",
         ),
         Icon::Upload => ("M12 15 L12 4.4 P 2.4 7.5 9 12 4.5 16.5 9 M5 19.5 L19 19.5", ""),
@@ -226,6 +278,22 @@ pub fn source(icon: Icon) -> (&'static str, &'static str) {
         Icon::ToBack => (
             "R 9.5 9.5 11 11 2.5",
             "G 2 3.5 3.5 14.5 3.5 14.5 7.5 7.5 7.5 7.5 14.5 3.5 14.5",
+        ),
+        Icon::Sound => (
+            "G 1.4 4 9.5 8 9.5 13 5.5 13 18.5 8 14.5 4 14.5 \
+             M16 9 Q18 12 16 15 M18.5 6.8 Q21 12 18.5 17.2",
+            "",
+        ),
+        Icon::SoundOff => (
+            "G 1.4 4 9.5 8 9.5 13 5.5 13 18.5 8 14.5 4 14.5 \
+             M16.5 9.5 L20.5 14.5 M20.5 9.5 L16.5 14.5",
+            "",
+        ),
+        Icon::Mic => (
+            "R 9 4 6 10 3 \
+             M6.5 11.5 C6.5 15.5 9 17.5 12 17.5 C15 17.5 17.5 15.5 17.5 11.5 \
+             M12 17.5 L12 20.5 M9 20.5 L15 20.5",
+            "",
         ),
     }
 }
@@ -425,6 +493,20 @@ pub const ALL: [Icon; COUNT] = [
     Icon::ToFront,
     Icon::ToBack,
     Icon::Upload,
+    Icon::Keyboard,
+    Icon::Bell,
+    Icon::Sliders,
+    Icon::Sidebar,
+    Icon::Expand,
+    Icon::Shrink,
+    Icon::Search,
+    Icon::Grid,
+    Icon::List,
+    Icon::Layers,
+    Icon::Back,
+    Icon::Sound,
+    Icon::SoundOff,
+    Icon::Mic,
 ];
 
 /// Draw `icon` centered on `center`, fitted to a `size` x `size` box.

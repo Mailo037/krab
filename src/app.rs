@@ -1,7 +1,7 @@
 //! The windowing layer: turns captures into overlay windows, routes input to
 //! [`Overlay`], and carries out what the user decided.
 
-use crate::capture::{self, Capture, Shot};
+use crate::capture::{self, Capture, Shot, WinInfo, WindowCache};
 use crate::config::Config;
 use crate::geom::RectI;
 use crate::hotkey::{self, Hotkeys, Slot};
@@ -41,16 +41,39 @@ pub enum UserEvent {
     TrayClick,
     RecordingDone(Result<PathBuf, String>),
     TextExtracted(Result<String, String>),
+    /// The translated lines of the selection, or why there are none.
+    Translations(WindowId, Result<Vec<crate::ocr::Translation>, String>),
     /// An upload finished: the link, or why it failed.
     Uploaded(Result<String, String>),
     /// Boxes over sensitive text in the selection, or why there are none.
-    Redacted(Result<Vec<crate::geom::RectF>, String>),
+    Redacted(WindowId, Result<Vec<crate::geom::RectF>, String>),
     /// A snip was added to the history (refresh the tray menu).
     HistoryChanged,
+    /// A full capture was written (see `full`).
+    FullSaved,
+    /// What the captures page lists, and the bytes full captures take up.
+    Captures(Vec<crate::gallery::Item>, u64),
+    /// A preview for the captures page.
+    Thumb(crate::gallery::ThumbKey, Option<crate::gallery::Thumb>),
+    /// A capture was read back for editing.
+    /// Also the file it was read from, if that is what gets edited.
+    EditReady(Box<Result<EditStart, String>>, Option<PathBuf>),
     /// A scrolling capture finished.
     Scrolled(Result<Image, String>),
     /// An update check finished; `true` when the user asked for it.
     Update(Result<update::Outcome, String>, bool),
+}
+
+/// An earlier capture that is opened in the overlay again.
+pub enum EditStart {
+    /// Everything that was on screen.
+    Full {
+        cap: Capture,
+        edit: overlay::Edit,
+        dir: PathBuf,
+    },
+    /// Only the finished picture.
+    Picture(Image),
 }
 
 /// How this process was started.
@@ -68,6 +91,8 @@ pub struct Launch {
     pub updated: bool,
     /// Open the settings window right away.
     pub open_settings: bool,
+    /// Start drawing on the live screen right away.
+    pub draw: bool,
     /// Krab was just installed as an app: welcome the user.
     pub installed: bool,
     pub exit_after: Option<Duration>,
@@ -83,10 +108,57 @@ struct OverlayWin {
     monitor: Option<MonitorHandle>,
     cursor: CursorKind,
     presented: bool,
+    /// A window for one picture instead of a whole monitor.
+    floating: bool,
+    /// The button of its title bar that was pressed.
+    pressed: Option<overlay::WindowHit>,
+    /// Scale, primary and name of the monitor, as captured.
+    shot: (f32, bool, String),
 }
 
 struct Session {
     wins: Vec<OverlayWin>,
+    keep: Keep,
+    /// The file that was opened for editing.
+    origin: Option<PathBuf>,
+}
+
+impl Session {
+    /// A picture being edited in an ordinary window, which leaves the screen
+    /// free for everything else.
+    fn is_window(&self) -> bool {
+        self.wins.iter().all(|w| w.floating)
+    }
+}
+
+/// What a session needs to keep a full capture once it finishes.
+enum Keep {
+    Nothing,
+    /// The screen as it is now.
+    Fresh {
+        windows: Vec<WinInfo>,
+        cache: Option<WindowCache>,
+    },
+    /// An old capture is being edited.
+    Same {
+        dir: PathBuf,
+        /// The monitor shown, and how it was fitted onto this one
+        /// (scale, x, y) if the monitors are not the same any more.
+        fitted: Option<(usize, (f32, f32, f32))>,
+    },
+}
+
+/// What differs from a new snip when an old one is opened.
+struct Start {
+    edit: Option<overlay::Edit>,
+    picture: Option<overlay::Picture>,
+    keep: Keep,
+    /// The file being edited, if it can be replaced.
+    origin: Option<PathBuf>,
+    /// Show the only picture on this monitor.
+    monitor: Option<MonitorHandle>,
+    /// In a window of its own size, not over the whole monitor.
+    floating: bool,
 }
 
 /// A hidden, ready-made overlay window for one monitor. Creating a window is
@@ -134,13 +206,15 @@ struct PinWin {
     last_click: Option<Instant>,
 }
 
-/// Markup over a running recording: a transparent window covering the
-/// recorded monitor. It lets every click through to the screen until the
-/// user starts drawing from the recording indicator.
+/// Markup over the live screen or a running recording: a transparent window
+/// covering one monitor. It lets every click through to the screen except
+/// while the user is drawing.
 struct LayerWin {
     window: Rc<Window>,
     surface: crate::platform::LayerSurface,
     overlay: Overlay,
+    /// The monitor it covers.
+    native: RectI,
     /// What the recorder paints into every frame.
     markup: std::sync::Arc<crate::record::LiveMarkup>,
     cursor: CursorKind,
@@ -150,9 +224,21 @@ struct LayerWin {
     return_focus: u64,
 }
 
+/// How a status window gets its pixels onto the screen.
+enum HudSurface {
+    /// An ordinary opaque window.
+    Plain(Surface),
+    /// See-through, for round corners and a shadow (Windows).
+    Layer(crate::platform::LayerSurface),
+}
+
 struct HudWin {
     window: Rc<Window>,
-    surface: Surface,
+    surface: HudSurface,
+    /// Room for the shadow on every side of the HUD (device pixels).
+    pad: i32,
+    /// When it was painted last.
+    drawn: Instant,
     hud: Hud,
     scale: f32,
     expires: Option<Instant>,
@@ -167,6 +253,10 @@ pub struct App {
     proxy: EventLoopProxy<UserEvent>,
     context: Option<softbuffer::Context<OwnedDisplayHandle>>,
     session: Option<Session>,
+    /// The edit window, while a new snip is taken over it.
+    parked: Option<Session>,
+    /// Quit once the open question about unsaved changes is answered.
+    quitting: bool,
     pool: Vec<PoolWin>,
     huds: Vec<HudWin>,
     mods: Mods,
@@ -181,10 +271,16 @@ pub struct App {
     recorder: Option<Recorder>,
     /// Markup drawn over the running recording.
     layer: Option<LayerWin>,
+    /// Drawings on the live screen, one per monitor at most.
+    sketches: Vec<LayerWin>,
     /// Background jobs (text extraction) still running.
     busy: usize,
     /// A finished snip waiting to be copied / saved.
     pending: Option<(Finish, Image)>,
+    /// What was on screen for that snip, to be kept with it.
+    pending_full: Option<crate::full::Pending>,
+    /// The file that snip was made from, for [`Finish::Save`].
+    replace: Option<PathBuf>,
     last_monitor: Option<MonitorHandle>,
     /// Show a sample toast (asked for by the settings, which have no event
     /// loop at hand).
@@ -210,6 +306,8 @@ struct SettingsWin {
     window: Rc<Window>,
     surface: Surface,
     ui: Settings,
+    /// Asks the preview thread for a picture; it ends with the window.
+    thumbs: mpsc::Sender<crate::gallery::ThumbKey>,
 }
 
 pub fn run(cfg: Config, launch: Launch) -> Result<(), String> {
@@ -235,6 +333,8 @@ pub fn run(cfg: Config, launch: Launch) -> Result<(), String> {
         proxy,
         context: None,
         session: None,
+        parked: None,
+        quitting: false,
         pool: Vec::new(),
         huds: Vec::new(),
         mods: Mods::default(),
@@ -244,8 +344,11 @@ pub fn run(cfg: Config, launch: Launch) -> Result<(), String> {
         settle: None,
         recorder: None,
         layer: None,
+        sketches: Vec::new(),
         busy: 0,
         pending: None,
+        pending_full: None,
+        replace: None,
         last_monitor: None,
         preview_toast: false,
         session_deadline: None,
@@ -277,6 +380,61 @@ fn cursor_icon(kind: CursorKind) -> CursorIcon {
 }
 
 /// Find the winit monitor a shot was taken from.
+/// Whether `shot` can be shown on `m` exactly where and as it was taken.
+fn shows_on(m: &MonitorHandle, shot: &Shot) -> bool {
+    let k = shot.px_per_unit();
+    let at = |v: i32| (v as f32 * k).round() as i32;
+    let pos = (m.position().x, m.position().y);
+    (m.size().width, m.size().height) == (shot.w, shot.h)
+        && (pos == (shot.native.x, shot.native.y) || pos == (at(shot.native.x), at(shot.native.y)))
+}
+
+/// Everything needed to edit the capture at `path` again, or only one screen
+/// or window of it.
+fn read_edit(path: &Path, part: Option<crate::full::Part>) -> Result<EditStart, String> {
+    use crate::full::Part;
+    let dir = crate::full::index(&crate::full::root()).remove(path);
+    let Some(dir) = dir else {
+        return crate::history::load(path).map(EditStart::Picture);
+    };
+    let (cap, edit) = match crate::full::load(&dir) {
+        Ok(full) => full,
+        Err(e) => {
+            eprintln!("krab: {e}");
+            return crate::history::load(path).map(EditStart::Picture);
+        }
+    };
+    let blank = |monitor: usize, rect: RectI, window| overlay::Edit {
+        monitor,
+        rect: rect.to_f(),
+        window,
+        lasso: None,
+        framed: false,
+        markup: Vec::new(),
+    };
+    let edit = match part {
+        None => edit,
+        Some(Part::Monitor(i)) => {
+            let shot = cap.shots.get(i).ok_or("that screen is gone")?;
+            blank(i, RectI::new(0, 0, shot.w as i32, shot.h as i32), None)
+        }
+        Some(Part::Window(id)) => {
+            let win = cap.windows.iter().find(|w| w.id == id);
+            let win = win.ok_or("that window is gone")?;
+            let (i, shot) = cap
+                .shots
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, s)| s.native.intersect(&win.rect).area())
+                .ok_or("that window is gone")?;
+            let bounds = RectI::new(0, 0, shot.w as i32, shot.h as i32);
+            let rect = shot.native_to_local(win.rect).intersect(&bounds);
+            blank(i, rect, Some(id))
+        }
+    };
+    Ok(EditStart::Full { cap, edit, dir })
+}
+
 fn match_monitor(monitors: &[MonitorHandle], shot: &Shot, index: usize) -> Option<MonitorHandle> {
     let k = shot.px_per_unit();
     let scaled = (
@@ -311,12 +469,14 @@ fn create_overlay_window(
     monitor: Option<&MonitorHandle>,
     native: RectI,
     size: (u32, u32),
+    hide_from_capture: bool,
 ) -> Option<Rc<Window>> {
     let mut attrs = Window::default_attributes()
         .with_title("Krab")
         .with_decorations(false)
         .with_resizable(false)
         .with_window_level(WindowLevel::AlwaysOnTop)
+        .with_content_protected(hide_from_capture)
         .with_visible(false);
     #[cfg(windows)]
     {
@@ -344,6 +504,47 @@ fn create_overlay_window(
         use winit::platform::macos::WindowAttributesExtMacOS;
         attrs = attrs.with_has_shadow(false);
     }
+    let window = el.create_window(attrs).ok()?;
+    crate::platform::suppress_caption_paint(&window);
+    Some(Rc::new(window))
+}
+
+/// An ordinary window, still hidden, for which Krab draws the title bar.
+/// `min` is its smallest size in logical pixels.
+fn own_window_attributes(
+    min: (f32, f32),
+    hide_from_capture: bool,
+) -> winit::window::WindowAttributes {
+    let icon = || winit::window::Icon::from_rgba(crate::brand::mark_rgba(64, true), 64, 64).ok();
+    let attrs = Window::default_attributes()
+        .with_title("Krab")
+        .with_min_inner_size(winit::dpi::LogicalSize::new(min.0, min.1))
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_content_protected(hide_from_capture)
+        .with_visible(false)
+        .with_window_icon(icon());
+    #[cfg(windows)]
+    let attrs = {
+        use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+        attrs
+            .with_undecorated_shadow(true)
+            .with_corner_preference(CornerPreference::Round)
+            .with_taskbar_icon(icon())
+            .with_drag_and_drop(false)
+    };
+    attrs
+}
+
+/// The window for editing one picture, at `native`.
+fn create_edit_window(
+    el: &ActiveEventLoop,
+    native: RectI,
+    hide_from_capture: bool,
+) -> Option<Rc<Window>> {
+    let attrs = own_window_attributes(overlay::MIN_WINDOW, hide_from_capture)
+        .with_position(PhysicalPosition::new(native.x, native.y))
+        .with_inner_size(PhysicalSize::new(native.w as u32, native.h as u32));
     let window = el.create_window(attrs).ok()?;
     crate::platform::suppress_caption_paint(&window);
     Some(Rc::new(window))
@@ -409,6 +610,60 @@ fn draw_layer(layer: &mut LayerWin) {
     }
 }
 
+/// Let `layer` take input for drawing, or only show its markup and let
+/// clicks through. Returns whether that changed anything.
+fn set_layer_drawing(layer: &mut LayerWin, on: bool) -> bool {
+    if layer.overlay.is_drawing() == on {
+        return false;
+    }
+    layer.overlay.set_drawing(on);
+    if on {
+        layer.return_focus = crate::platform::active_window();
+        layer.surface.set_click_through(false);
+        layer.window.focus_window();
+    } else {
+        layer.surface.set_click_through(true);
+        crate::platform::activate_window(std::mem::take(&mut layer.return_focus));
+    }
+    layer.markup.set(layer.overlay.markup());
+    draw_layer(layer);
+    true
+}
+
+/// Take a layer and its markup off the screen.
+fn drop_layer(mut layer: LayerWin) {
+    if layer.overlay.is_drawing() {
+        crate::platform::activate_window(std::mem::take(&mut layer.return_focus));
+    }
+    layer.window.set_visible(false);
+}
+
+/// Let the settings or the edit window fill the screen it is on, or make it as big as it
+/// was before.
+fn set_own_fullscreen(window: &Window, on: bool) {
+    // On Windows the shadow takes a line of pixels at the edge, and the round
+    // corners would show what is behind.
+    #[cfg(windows)]
+    let dress = |on: bool| {
+        use winit::platform::windows::{CornerPreference, WindowExtWindows};
+        window.set_undecorated_shadow(on);
+        window.set_corner_preference(if on {
+            CornerPreference::Round
+        } else {
+            CornerPreference::DoNotRound
+        });
+    };
+    #[cfg(windows)]
+    if on {
+        dress(false);
+    }
+    window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+    #[cfg(windows)]
+    if !on {
+        dress(true);
+    }
+}
+
 /// The overlay key for a key press, if it has one.
 fn overlay_key(key: &WinitKey) -> Option<overlay::Key> {
     match key {
@@ -426,14 +681,35 @@ fn overlay_key(key: &WinitKey) -> Option<overlay::Key> {
 }
 
 fn draw_hud(win: &mut HudWin) {
+    win.drawn = Instant::now();
+    let surface = match &mut win.surface {
+        HudSurface::Plain(s) => s,
+        HudSurface::Layer(layer) => {
+            let (w, h) = layer.size();
+            let pad = win.pad as u32;
+            let (cw, ch) = (w - 2 * pad, h - 2 * pad);
+            let mut card = vec![0u32; (cw * ch) as usize];
+            win.hud.render(&mut card, cw, ch, win.scale, win.hovered);
+            let px = layer.pixels();
+            px.fill(0);
+            let r = crate::geom::RectF::new(pad as f32, pad as f32, cw as f32, ch as f32);
+            let radius = win.hud.radius() * win.scale;
+            let mut c = crate::gfx::Canvas::new(px, w, h);
+            // The shadow reaches further down than up, by 0.3 of its spread.
+            c.shadow(r, radius, pad as f32 / 1.3, 0.5);
+            c.draw_image(&card, cw, ch, r, radius);
+            layer.present(None);
+            return;
+        }
+    };
     let size = win.window.inner_size();
     let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
         return;
     };
-    if win.surface.resize(w, h).is_err() {
+    if surface.resize(w, h).is_err() {
         return;
     }
-    let Ok(mut buf) = win.surface.buffer_mut() else {
+    let Ok(mut buf) = surface.buffer_mut() else {
         return;
     };
     win.hud
@@ -475,6 +751,11 @@ impl App {
         self.context.as_ref()
     }
 
+    /// Whether the overlay is over the screen (an edit window is not).
+    fn covers_screen(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| !s.is_window())
+    }
+
     fn idle(&self) -> bool {
         self.session.is_none()
             && self.huds.is_empty()
@@ -486,6 +767,7 @@ impl App {
             && self.pending.is_none()
             && self.settings.is_none()
             && self.pins.is_empty()
+            && self.sketches.is_empty()
             && self.scrolling.is_none()
             && !output::clipboard_busy()
     }
@@ -513,7 +795,9 @@ impl App {
             }
             let size = (w, h);
             let native = RectI::new(x, y, w as i32, h as i32);
-            if let Some(window) = create_overlay_window(el, Some(&m), native, size) {
+            if let Some(window) =
+                create_overlay_window(el, Some(&m), native, size, self.cfg.hide_from_capture)
+            {
                 self.pool.push(PoolWin { window, monitor: m });
             }
         }
@@ -537,8 +821,7 @@ impl App {
             }
             return;
         }
-        if self.session.is_some() || self.capturing || self.delay.is_some() || self.settle.is_some()
-        {
+        if self.covers_screen() || self.capturing || self.delay.is_some() || self.settle.is_some() {
             return;
         }
         if req.delay > 0 {
@@ -546,23 +829,267 @@ impl App {
             self.begin_delay(el, secs, Request { delay: 0, ..req });
             return;
         }
+        if self.rest_sketches() {
+            // The drawing belongs in the picture, its toolbar does not: give
+            // the screen a moment to show it without.
+            self.settle = Some((Instant::now() + Duration::from_millis(80), req));
+            return;
+        }
         self.capturing = true;
         let proxy = self.proxy.clone();
-        let precapture = self.cfg.precapture_windows && req.kind == Kind::Snip;
+        let snip = req.kind == Kind::Snip;
+        let keep = self.cfg.full_captures && snip;
+        let precapture = self.cfg.precapture_windows && snip;
         let active = req.active;
         std::thread::spawn(move || {
             let mut result = capture::capture_all(active);
-            if precapture {
+            if keep {
+                result = result.map(Capture::precapture_all);
+            } else if precapture {
                 result = result.map(Capture::precapture);
             }
             let _ = proxy.send_event(UserEvent::Captured(Box::new(result), req));
         });
     }
 
-    fn open_session(&mut self, el: &ActiveEventLoop, cap: Capture, req: Request) {
+    /// Open an earlier capture in the overlay again.
+    fn open_edit(&mut self, el: &ActiveEventLoop, start: EditStart, origin: Option<PathBuf>) {
+        // One edit window at a time: it may hold changes.
+        if let Some(session) = self.session.as_ref().filter(|s| s.is_window()) {
+            for win in &session.wins {
+                win.window.set_minimized(false);
+                win.window.focus_window();
+            }
+            return;
+        }
+        if self.session.is_some()
+            || self.capturing
+            || self.recorder.is_some()
+            || self.scrolling.is_some()
+            || self.delay.is_some()
+            || self.settle.is_some()
+        {
+            return;
+        }
+        let monitors: Vec<MonitorHandle> = el
+            .available_monitors()
+            .filter(crate::platform::monitor_alive)
+            .collect();
+        // Where the settings window is, if only one monitor is needed.
+        let here = self
+            .settings
+            .as_ref()
+            .and_then(|s| live_monitor(s.window.current_monitor()))
+            .or_else(|| live_monitor(el.primary_monitor()))
+            .or_else(|| monitors.first().cloned());
+        let Some(here) = here else {
+            return;
+        };
+        let (mw, mh) = (here.size().width, here.size().height);
+        let scale = here.scale_factor() as f32;
+        let req = Request {
+            mode: Some(Mode::Rect),
+            quick: Some(false),
+            ..Request::default()
+        };
+        let (cap, mut start) = match start {
+            EditStart::Full { cap, edit, dir } => {
+                let same = cap
+                    .shots
+                    .iter()
+                    .all(|s| monitors.iter().any(|m| shows_on(m, s)));
+                if same {
+                    let start = Start {
+                        edit: Some(edit),
+                        picture: None,
+                        keep: Keep::Same { dir, fitted: None },
+                        monitor: None,
+                        floating: false,
+                        origin: None,
+                    };
+                    (cap, start)
+                } else {
+                    // Other monitors by now: show the one that matters here.
+                    let Capture {
+                        mut shots,
+                        windows,
+                        precaptured,
+                        ..
+                    } = cap;
+                    let index = edit.monitor.min(shots.len() - 1);
+                    let shot = shots.swap_remove(index);
+                    let fit = overlay::fit(shot.w, shot.h, mw, mh);
+                    let (k, x, y) = fit;
+                    // Native units per pixel of the fitted picture, so that
+                    // the windows end up where they are shown.
+                    let unit = 1.0 / (shot.px_per_unit() * k);
+                    let f = |v: f32| (v * unit).round() as i32;
+                    let native = RectI::new(
+                        shot.native.x - f(x),
+                        shot.native.y - f(y),
+                        f(mw as f32),
+                        f(mh as f32),
+                    );
+                    let shot = Shot {
+                        px: overlay::fitted(&shot.px, shot.w, shot.h, mw, mh),
+                        native,
+                        w: mw,
+                        h: mh,
+                        scale,
+                        ..shot
+                    };
+                    let cap = Capture {
+                        shots: vec![shot],
+                        windows,
+                        cursor: None,
+                        active: None,
+                        precaptured,
+                    };
+                    let edit = overlay::Edit {
+                        monitor: 0,
+                        ..edit.mapped(k, x, y)
+                    };
+                    let start = Start {
+                        edit: Some(edit),
+                        picture: None,
+                        keep: Keep::Same {
+                            dir,
+                            fitted: Some((index, fit)),
+                        },
+                        monitor: Some(here),
+                        floating: false,
+                        origin: None,
+                    };
+                    (cap, start)
+                }
+            }
+            EditStart::Picture(img) => {
+                // Only a picture as big as the monitor covers all of it.
+                let window = overlay::window_size(img.w, img.h, scale, mw, mh);
+                let floating = window.is_some();
+                let (w, h) = window.unwrap_or((mw, mh));
+                let corner = here.position();
+                let native = RectI::new(
+                    corner.x + (mw - w) as i32 / 2,
+                    corner.y + (mh - h) as i32 / 2,
+                    w as i32,
+                    h as i32,
+                );
+                let spot = overlay::fit(img.w, img.h, w, h);
+                let mut picture = overlay::Picture {
+                    w: img.w,
+                    h: img.h,
+                    px: crate::gfx::rgba_to_argb(&img.rgba),
+                    alpha: (!img.is_opaque())
+                        .then(|| img.rgba.chunks_exact(4).map(|p| p[3]).collect()),
+                    at: Default::default(),
+                };
+                picture.at = picture.rect_at(spot);
+                let shot = Shot {
+                    native,
+                    w,
+                    h,
+                    px: picture.placed(w, h, spot),
+                    scale,
+                    primary: true,
+                    name: String::new(),
+                };
+                let cap = Capture {
+                    shots: vec![shot],
+                    windows: Vec::new(),
+                    cursor: None,
+                    active: None,
+                    precaptured: None,
+                };
+                let start = Start {
+                    edit: None,
+                    picture: Some(picture),
+                    keep: Keep::Nothing,
+                    monitor: Some(here),
+                    floating,
+                    origin: None,
+                };
+                (cap, start)
+            }
+        };
+        start.origin = origin;
+        self.open_session(el, cap, req, Some(start));
+    }
+
+    /// Read a capture back on another thread; `EditReady` follows.
+    fn load_edit(&mut self, path: PathBuf, part: Option<crate::full::Part>) {
+        self.busy += 1;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            // A part of a capture is another picture than the file.
+            let origin = part.is_none().then(|| path.clone());
+            let result = read_edit(&path, part);
+            let _ = proxy.send_event(UserEvent::EditReady(Box::new(result), origin));
+        });
+    }
+
+    /// What to keep of the session that finished on monitor `idx`.
+    fn take_full(&mut self, idx: usize) -> Option<crate::full::Pending> {
+        use crate::full::{Pending, Pixels};
+        let session = self.session.as_mut()?;
+        match std::mem::replace(&mut session.keep, Keep::Nothing) {
+            Keep::Nothing => None,
+            Keep::Fresh { windows, cache } => {
+                let edit = session.wins[idx].overlay.edit_state(idx)?;
+                let shots = session
+                    .wins
+                    .iter_mut()
+                    .map(|win| {
+                        let (px, w, h) = win.overlay.take_screen();
+                        let (scale, primary, name) = win.shot.clone();
+                        Shot {
+                            native: win.native,
+                            w,
+                            h,
+                            px,
+                            scale,
+                            primary,
+                            name,
+                        }
+                    })
+                    .collect();
+                let pixels = Pixels::Fresh {
+                    shots,
+                    windows,
+                    cache,
+                };
+                Some(Pending { pixels, edit })
+            }
+            Keep::Same { dir, fitted } => {
+                let win = &session.wins[idx];
+                let edit = match fitted {
+                    Some((monitor, (k, x, y))) => {
+                        let edit = win.overlay.edit_state(monitor)?;
+                        edit.mapped(1.0 / k, -x / k, -y / k)
+                    }
+                    None => win.overlay.edit_state(win.index)?,
+                };
+                let pixels = Pixels::Same(dir);
+                Some(Pending { pixels, edit })
+            }
+        }
+    }
+
+    fn open_session(
+        &mut self,
+        el: &ActiveEventLoop,
+        cap: Capture,
+        req: Request,
+        start: Option<Start>,
+    ) {
         trace::mark("capture received");
         // Our own toasts must not sit on top of the overlay.
         self.huds.retain(|h| !matches!(h.hud, Hud::Toast { .. }));
+        if !start.as_ref().is_some_and(|s| s.floating) {
+            // Nor drawings: they are in the picture already.
+            self.rest_sketches();
+            self.cloak_sketches(true);
+        }
 
         self.sync_pool(el);
         let monitors: Vec<MonitorHandle> = el.available_monitors().collect();
@@ -581,7 +1108,7 @@ impl App {
         }
         opts.quick_text = req.text;
         opts.scroll = req.scroll;
-        if req.kind == Kind::Record {
+        if req.kind == Kind::Record && opts.record_format == crate::record::Format::Mp4 {
             crate::record::warm_up();
         }
         let cursor = cap.cursor;
@@ -592,12 +1119,22 @@ impl App {
             precaptured,
             ..
         } = cap;
-        opts.precaptured = precaptured;
+        opts.precaptured = precaptured.clone();
+        if start.is_some() {
+            // The windows of back then: what is open now is something else.
+            opts.grab_window = None;
+            opts.window_icon = None;
+        }
+        let only = start.as_ref().and_then(|s| s.monitor.clone());
+        let floating = start.as_ref().is_some_and(|s| s.floating);
         let mut wins = Vec::with_capacity(shots.len());
         let mut focus = 0;
 
         for (index, shot) in shots.into_iter().enumerate() {
-            let monitor = match_monitor(&monitors, &shot, index);
+            let monitor = only
+                .clone()
+                .or_else(|| match_monitor(&monitors, &shot, index));
+            let meta = (shot.scale, shot.primary, shot.name.clone());
             let native = shot.native;
             let (w, h) = (shot.w, shot.h);
             let under_cursor = match cursor {
@@ -607,7 +1144,8 @@ impl App {
             let overlay = Overlay::new(shot, &windows, opts.clone(), shared);
 
             // Prefer a pre-made window for this monitor.
-            let pooled = monitor.as_ref().and_then(monitor_key).and_then(|key| {
+            let covered = monitor.as_ref().filter(|_| !floating);
+            let pooled = covered.and_then(monitor_key).and_then(|key| {
                 self.pool
                     .iter()
                     .position(|p| monitor_key(&p.monitor) == Some(key))
@@ -615,10 +1153,18 @@ impl App {
             });
             let window = match pooled {
                 Some(window) => window,
-                None => match create_overlay_window(el, monitor.as_ref(), native, (w, h)) {
-                    Some(window) => window,
-                    None => continue,
-                },
+                None => {
+                    let hide = self.cfg.hide_from_capture;
+                    let window = if floating {
+                        create_edit_window(el, native, hide)
+                    } else {
+                        create_overlay_window(el, covered, native, (w, h), hide)
+                    };
+                    let Some(window) = window else {
+                        continue;
+                    };
+                    window
+                }
             };
             let Some(context) = self.context(el) else {
                 continue;
@@ -638,6 +1184,9 @@ impl App {
                 monitor,
                 cursor: CursorKind::Default,
                 presented: false,
+                floating,
+                pressed: None,
+                shot: meta,
             });
         }
         if wins.is_empty() {
@@ -668,9 +1217,39 @@ impl App {
         if mode == Mode::Fullscreen {
             wins[focus].overlay.select_all();
         }
+        let mut origin = None;
+        let keep = match start {
+            Some(start) => {
+                origin = start.origin;
+                wins[focus].overlay.set_replaceable(origin.is_some());
+                if let Some(edit) = start.edit {
+                    focus = wins
+                        .iter()
+                        .position(|w| w.index == edit.monitor)
+                        .unwrap_or(focus);
+                    wins[focus].overlay.set_replaceable(origin.is_some());
+                    wins[focus].overlay.restore_edit(edit);
+                }
+                if let Some(picture) = start.picture {
+                    let ov = &mut wins[focus].overlay;
+                    if start.floating {
+                        ov.set_picture_window(picture);
+                    } else {
+                        ov.set_picture(picture);
+                    }
+                }
+                start.keep
+            }
+            None if self.cfg.full_captures && req.kind == Kind::Snip => Keep::Fresh {
+                windows,
+                cache: precaptured,
+            },
+            None => Keep::Nothing,
+        };
         self.last_monitor = wins[focus].monitor.clone();
         for (i, win) in wins.iter_mut().enumerate() {
             win.overlay.set_mods(self.mods);
+            win.window.set_content_protected(self.cfg.hide_from_capture);
             if cfg!(windows) {
                 // Render first, then show and blit while cloaked: the overlay
                 // appears with its first frame already in place.
@@ -694,7 +1273,7 @@ impl App {
             #[cfg(target_os = "macos")]
             {
                 use winit::platform::macos::WindowExtMacOS;
-                if !win.window.simple_fullscreen() {
+                if !floating && !win.window.simple_fullscreen() {
                     win.window.set_simple_fullscreen(true);
                 }
             }
@@ -707,19 +1286,22 @@ impl App {
         for win in &mut wins {
             win.overlay.scan_qr();
         }
-        self.session = Some(Session { wins });
+        // An edit window stays where it is and goes on after this snip.
+        self.parked = self.session.take().filter(Session::is_window);
+        self.session = Some(Session { wins, keep, origin });
         self.session_deadline = self.launch.exit_after.map(|d| Instant::now() + d);
         self.after_input(el, focus);
     }
 
     fn close_session(&mut self) {
         if let Some(session) = self.session.take() {
+            self.cloak_sketches(false);
             for win in session.wins {
                 win.window.set_visible(false);
                 // Keep the window for the next snip; its pixel buffers (the
                 // surface) are dropped so an idle Krab stays small.
                 if let (true, Some(monitor)) = (
-                    POOL_WINDOWS && self.launch.daemon,
+                    POOL_WINDOWS && self.launch.daemon && !win.floating,
                     live_monitor(win.monitor),
                 ) {
                     self.pool.push(PoolWin {
@@ -728,7 +1310,21 @@ impl App {
                     });
                 }
             }
+            // Back to the edit window, if one is open.
+            self.session = self.parked.take();
+            for win in self.session.iter().flat_map(|s| &s.wins) {
+                win.window.request_redraw();
+            }
         }
+    }
+
+    /// The overlay a background job was started from, if it is still open and
+    /// has something selected.
+    fn asking_overlay(&mut self, id: WindowId) -> Option<&mut OverlayWin> {
+        let sessions = self.session.iter_mut().chain(&mut self.parked);
+        sessions
+            .flat_map(|s| &mut s.wins)
+            .find(|w| w.window.id() == id && w.overlay.has_selection())
     }
 
     /// Bookkeeping after any input reached overlay `idx`.
@@ -745,9 +1341,16 @@ impl App {
             }
         }
         let shared = session.wins[idx].overlay.shared();
+        let rec_format = session.wins[idx].overlay.record_format();
+        let rec_audio = session.wins[idx].overlay.record_audio();
         let outcome = session.wins[idx].overlay.take_outcome();
+        if outcome.is_none() && !session.wins[idx].overlay.is_asking() {
+            // Answered with "Cancel": Krab stays.
+            self.quitting = false;
+        }
         for win in &mut session.wins {
             win.overlay.set_shared(shared);
+            win.overlay.set_record_prefs(rec_format, rec_audio);
             let kind = win.overlay.cursor_kind();
             if kind != win.cursor {
                 win.cursor = kind;
@@ -757,8 +1360,32 @@ impl App {
                 win.window.request_redraw();
             }
         }
+        if rec_format.as_str() != self.cfg.record_format
+            || rec_audio.as_str() != self.cfg.record_audio
+        {
+            self.cfg.record_format = rec_format.as_str().into();
+            self.cfg.record_audio = rec_audio.as_str().into();
+            let _ = self.cfg.save();
+            if let Some(sw) = &mut self.settings {
+                sw.ui.cfg.record_format = self.cfg.record_format.clone();
+                sw.ui.cfg.record_audio = self.cfg.record_audio.clone();
+                sw.ui.invalidate();
+                sw.window.request_redraw();
+            }
+            if rec_format == crate::record::Format::Mp4 {
+                crate::record::warm_up();
+            }
+        }
         if let Some(outcome) = outcome {
             self.handle_outcome(el, idx, outcome);
+        }
+    }
+
+    fn set_edit_fullscreen(&mut self, idx: usize, on: bool) {
+        if let Some(win) = self.session.as_mut().and_then(|s| s.wins.get_mut(idx)) {
+            set_own_fullscreen(&win.window, on);
+            win.overlay.set_fullscreen(on);
+            win.window.request_redraw();
         }
     }
 
@@ -780,11 +1407,31 @@ impl App {
             Outcome::CopyText(text) => {
                 let _ = output::copy_text(&text);
             }
-            Outcome::Cancel => self.close_session(),
+            Outcome::Cancel => {
+                self.close_session();
+                if self.quitting {
+                    self.quit(el);
+                }
+            }
+            Outcome::LeaveFullscreen => self.set_edit_fullscreen(idx, false),
             Outcome::Redact(img) => {
+                let Some(id) = self.session.as_ref().map(|s| s.wins[idx].window.id()) else {
+                    return;
+                };
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
-                    let _ = proxy.send_event(UserEvent::Redacted(crate::redact::find(&img)));
+                    let _ = proxy.send_event(UserEvent::Redacted(id, crate::redact::find(&img)));
+                });
+            }
+            Outcome::Translate(img, language) => {
+                let Some(id) = self.session.as_ref().map(|s| s.wins[idx].window.id()) else {
+                    return;
+                };
+                self.busy += 1;
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let result = crate::ocr::translate_lines(&img, &language);
+                    let _ = proxy.send_event(UserEvent::Translations(id, result));
                 });
             }
             Outcome::Scroll(rect) => {
@@ -807,6 +1454,8 @@ impl App {
                         Some(PhysicalPosition::new(o.x + sel.x, o.y + sel.y))
                     });
                 }
+                self.pending_full = self.take_full(idx);
+                self.replace = self.session.as_mut().and_then(|s| s.origin.take());
                 self.close_session();
                 // Delivered from `about_to_wait`: showing a native dialog (a
                 // nested message loop) from inside a window-event callback
@@ -847,18 +1496,75 @@ impl App {
 
     // ---- results -----------------------------------------------------------
 
-    /// Remember a finished snip for the tray's "Recent snips".
-    fn remember(&self, img: &Image, saved: Option<PathBuf>) {
-        if !self.cfg.history {
+    /// Remember a finished snip for the tray's "Recent snips" and the
+    /// captures page, with everything that was on screen if that is kept.
+    fn remember(&mut self, img: &Image, saved: Option<PathBuf>) {
+        let full = self.pending_full.take();
+        let history = self.cfg.history;
+        if !history && (full.is_none() || saved.is_none()) {
             return;
         }
+        if full.is_some() {
+            self.busy += 1;
+        }
+        let limit = self.full_limit();
         let img = img.clone();
         let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            if crate::history::add(&img, saved.as_deref()).is_ok() {
-                let _ = proxy.send_event(UserEvent::HistoryChanged);
+        let writing = std::thread::spawn(move || {
+            let path = if history {
+                crate::history::add(&img, saved.as_deref()).ok()
+            } else {
+                saved
+            };
+            drop(img);
+            let _ = proxy.send_event(UserEvent::HistoryChanged);
+            if let Some(full) = full {
+                if let Some(path) = path {
+                    let root = crate::full::root();
+                    if let Err(e) = crate::full::save(&root, &path, full, limit) {
+                        eprintln!("krab: could not keep the full capture: {e}");
+                    }
+                }
+                let _ = proxy.send_event(UserEvent::FullSaved);
             }
         });
+        if self.quitting {
+            let _ = writing.join();
+        }
+    }
+
+    /// How many bytes full captures may take up.
+    fn full_limit(&self) -> u64 {
+        self.cfg.full_captures_gb as u64 * 1_000_000_000
+    }
+
+    /// Read the list for the captures page again, if it can be seen.
+    fn refresh_captures(&self) {
+        if self.settings.is_none() {
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let items = crate::gallery::list(&cfg);
+            let bytes = crate::full::size(&crate::full::root());
+            let _ = proxy.send_event(UserEvent::Captures(items, bytes));
+        });
+    }
+
+    /// Write an edited picture over its file, or as a new one.
+    fn write_edited(&mut self, kind: Finish, img: &Image) -> Result<PathBuf, String> {
+        match self.replace.take() {
+            Some(path) if kind == Finish::Save => {
+                img.replace(&path, self.cfg.jpeg_quality)?;
+                if let Some(sw) = &mut self.settings {
+                    sw.ui.forget_thumbs(&path);
+                    sw.window.request_redraw();
+                }
+                Ok(path)
+            }
+            _ => output::auto_save(img, &self.cfg),
+        }
     }
 
     fn deliver(&mut self, el: &ActiveEventLoop, kind: Finish, img: Image) {
@@ -909,6 +1615,25 @@ impl App {
                 }
                 self.toast(el, title, detail, Some(&img), action);
             }
+            Finish::Save | Finish::SaveCopy => match self.write_edited(kind, &img) {
+                Ok(path) => {
+                    self.remember(&img, Some(path.clone()));
+                    let detail = format!("Saved to {} - click to open", folder_name(&path));
+                    self.toast(
+                        el,
+                        "Screenshot saved".into(),
+                        detail,
+                        Some(&img),
+                        Some(path),
+                    );
+                }
+                // The changes must not get lost: let the user pick a place.
+                Err(e) => {
+                    self.quitting = false;
+                    self.toast(el, "Could not save".into(), e, Some(&img), None);
+                    self.deliver(el, Finish::SaveAs, img);
+                }
+            },
             Finish::SaveAs => {
                 // Copy first so the snip survives a cancelled dialog.
                 let copied = self.cfg.copy_to_clipboard && output::copy_image(&img).is_ok();
@@ -972,6 +1697,27 @@ impl App {
                         proxy.send_event(UserEvent::TextExtracted(crate::ocr::extract_text(&img)));
                 });
             }
+            Finish::GoogleLens => {
+                // Google Lens accepts pasted images: the snip goes on the
+                // clipboard, ready to paste.
+                let copied = output::copy_image(&img).is_ok();
+                output::open_url("https://lens.google.com/");
+                self.toast(
+                    el,
+                    "Google Lens opened".into(),
+                    if copied {
+                        if cfg!(target_os = "macos") {
+                            "Paste the snip there with Cmd+V".into()
+                        } else {
+                            "Paste the snip there with Ctrl+V".into()
+                        }
+                    } else {
+                        "The snip could not be copied".into()
+                    },
+                    None,
+                    None,
+                );
+            }
             Finish::Upload => {
                 self.remember(&img, None);
                 self.busy += 1;
@@ -1030,7 +1776,7 @@ impl App {
             let pos = crate::hud::ToastPos::parse(&self.cfg.toast_position);
             let (tw, th) = size.thumb_size();
             let thumb = img.map(|i| crate::hud::thumbnail(i, tw, th));
-            let hud = Hud::toast(title, detail, thumb, action, size);
+            let hud = Hud::toast(title, detail, thumb, action, size).at_top(pos.top());
             self.show_hud(el, hud, Anchor::Toast(pos), Some(crate::hud::TOAST_TIME));
         }
     }
@@ -1050,6 +1796,11 @@ impl App {
         };
         let (lw, lh) = hud.size();
         let (w, h) = ((lw * scale).round() as u32, (lh * scale).round() as u32);
+        let margin = (16.0 * scale) as i32;
+        // See-through around the round shape, with room for a shadow in the
+        // gap kept to the edge of the screen.
+        let see_through = cfg!(windows);
+        let mut pad = if see_through { margin } else { 0 };
         let (x, y) = match anchor {
             Anchor::TopCenter => (
                 origin.x + (area.width as i32 - w as i32) / 2,
@@ -1067,9 +1818,13 @@ impl App {
                         area.width as i32,
                         area.height as i32 - (48.0 * scale) as i32,
                     ));
-                pos.place(work, w as i32, h as i32, (16.0 * scale) as i32)
+                pos.place(work, w as i32, h as i32, margin)
             }
         };
+        let (x, y) = (x - pad, y - pad);
+        let (w, h) = (w + 2 * pad as u32, h + 2 * pad as u32);
+        let protected = self.cfg.hide_from_capture
+            || matches!(hud, Hud::Recording { .. } | Hud::Scrolling { .. });
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut attrs = Window::default_attributes()
             .with_title("Krab")
@@ -1077,6 +1832,7 @@ impl App {
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_active(false)
+            .with_content_protected(protected)
             .with_visible(false)
             .with_inner_size(PhysicalSize::new(w, h))
             .with_position(PhysicalPosition::new(x, y));
@@ -1085,36 +1841,58 @@ impl App {
             use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
             attrs = attrs
                 .with_skip_taskbar(true)
-                .with_corner_preference(CornerPreference::Round);
+                .with_corner_preference(if see_through {
+                    CornerPreference::DoNotRound
+                } else {
+                    CornerPreference::Round
+                });
         }
         let Ok(window) = el.create_window(attrs) else {
             return;
         };
         crate::platform::suppress_caption_paint(&window);
         let window = Rc::new(window);
-        if matches!(hud, Hud::Recording { .. } | Hud::Scrolling { .. }) {
-            // Keep the indicator out of what is being captured.
-            window.set_content_protected(true);
-        }
-        let Some(context) = self.context(el) else {
-            return;
+        // Created hidden: show it cloaked and uncloak it with its first frame
+        // in place, so no white bar or empty window flashes up first.
+        crate::platform::cloak(&window, true);
+        let layer = if see_through {
+            window.set_visible(true);
+            crate::platform::LayerSurface::new(&window, (x, y), w, h)
+        } else {
+            None
         };
-        let Ok(surface) = softbuffer::Surface::new(context, window.clone()) else {
-            return;
+        let surface = if let Some(mut layer) = layer {
+            layer.set_click_through(false);
+            HudSurface::Layer(layer)
+        } else {
+            if pad > 0 {
+                // No see-through window: an ordinary one without the shadow,
+                // so a recording can always be stopped.
+                let size = PhysicalSize::new(w - 2 * pad as u32, h - 2 * pad as u32);
+                let _ = window.request_inner_size(size);
+                window.set_outer_position(PhysicalPosition::new(x + pad, y + pad));
+                pad = 0;
+            }
+            let Some(context) = self.context(el) else {
+                return;
+            };
+            let Ok(surface) = softbuffer::Surface::new(context, window.clone()) else {
+                return;
+            };
+            window.set_visible(true);
+            HudSurface::Plain(surface)
         };
         let mut win = HudWin {
             window,
             surface,
+            pad,
+            drawn: Instant::now(),
             hud,
             scale,
             expires: ttl.map(|d| Instant::now() + d),
             ttl,
             hovered: false,
         };
-        // Created hidden: show it cloaked and uncloak it with its first frame
-        // in place, so no white bar or empty window flashes up first.
-        crate::platform::cloak(&win.window, true);
-        win.window.set_visible(true);
         draw_hud(&mut win);
         crate::platform::cloak(&win.window, false);
         win.window.request_redraw();
@@ -1126,7 +1904,9 @@ impl App {
     fn begin_delay(&mut self, el: &ActiveEventLoop, secs: u32, req: Request) {
         let deadline = Instant::now() + Duration::from_secs(secs as u64);
         self.delay = Some((deadline, req));
-        self.show_hud(el, Hud::Countdown { deadline }, Anchor::TopCenter, None);
+        let total = Duration::from_secs(secs as u64);
+        let hud = Hud::Countdown { deadline, total };
+        self.show_hud(el, hud, Anchor::TopCenter, None);
     }
 
     // ---- recording ---------------------------------------------------------
@@ -1143,6 +1923,7 @@ impl App {
     ) {
         let proxy = self.proxy.clone();
         let settings = crate::record::Settings {
+            format: crate::record::Format::parse(&self.cfg.record_format),
             fps: self.cfg.record_fps,
             dir: self.cfg.video_dir(),
             cursor: self.cfg.record_cursor,
@@ -1152,7 +1933,7 @@ impl App {
             markup: None,
         };
         // Before the indicator, so the indicator stays on top of it.
-        self.layer = self.open_layer(el, native, rect, markup.clone());
+        self.layer = self.open_layer(el, native, Some(rect), markup.clone());
         let fixed = || {
             // No layer here: the markup drawn beforehand still shows.
             let scale = self
@@ -1188,13 +1969,14 @@ impl App {
         );
     }
 
-    /// The transparent window for markup over a recording of `region` on the
-    /// monitor at `native` (`None` where the platform cannot show one).
+    /// The transparent window for markup on the monitor at `native`: over a
+    /// recording of `region`, or else on the live screen (`None` where the
+    /// platform cannot show one).
     fn open_layer(
         &mut self,
         el: &ActiveEventLoop,
         native: RectI,
-        region: RectI,
+        region: Option<RectI>,
         markup: Vec<crate::annotate::Annotation>,
     ) -> Option<LayerWin> {
         let (w, h) = (native.w.max(1) as u32, native.h.max(1) as u32);
@@ -1205,6 +1987,10 @@ impl App {
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_active(false)
+            // Recordings paint the markup themselves, without the toolbars. A
+            // drawing on the live screen is shown unless Krab is hidden from
+            // screen capture.
+            .with_content_protected(region.is_some() || self.cfg.hide_from_capture)
             .with_visible(false)
             .with_inner_size(PhysicalSize::new(w, h))
             .with_position(PhysicalPosition::new(native.x, native.y));
@@ -1215,8 +2001,6 @@ impl App {
         }
         let window = el.create_window(attrs).ok()?;
         crate::platform::suppress_caption_paint(&window);
-        // Recordings paint the markup themselves, without the toolbars.
-        window.set_content_protected(true);
         crate::platform::cloak(&window, true);
         window.set_visible(true);
         let Some(surface) = crate::platform::LayerSurface::new(&window, (native.x, native.y), w, h)
@@ -1228,7 +2012,11 @@ impl App {
             .last_monitor
             .as_ref()
             .map_or(1.0, |m| m.scale_factor() as f32);
-        let mut overlay = Overlay::live(w, h, scale, region, self.cfg.annotation_color());
+        let color = self.cfg.annotation_color();
+        let mut overlay = match region {
+            Some(region) => Overlay::live(w, h, scale, region, color),
+            None => Overlay::sketch(w, h, scale, color),
+        };
         overlay.set_markup(markup.clone());
         let live = crate::record::LiveMarkup::new(scale);
         live.set(markup);
@@ -1236,6 +2024,7 @@ impl App {
             window: Rc::new(window),
             surface,
             overlay,
+            native,
             markup: std::sync::Arc::new(live),
             cursor: CursorKind::Default,
             presented: false,
@@ -1251,20 +2040,9 @@ impl App {
         let Some(layer) = self.layer.as_mut() else {
             return;
         };
-        if layer.overlay.is_drawing() == on {
+        if !set_layer_drawing(layer, on) {
             return;
         }
-        layer.overlay.set_drawing(on);
-        if on {
-            layer.return_focus = crate::platform::active_window();
-            layer.surface.set_click_through(false);
-            layer.window.focus_window();
-        } else {
-            layer.surface.set_click_through(true);
-            crate::platform::activate_window(std::mem::take(&mut layer.return_focus));
-        }
-        layer.markup.set(layer.overlay.markup());
-        draw_layer(layer);
         for win in &mut self.huds {
             if let Hud::Recording {
                 drawing: Some(d), ..
@@ -1279,16 +2057,117 @@ impl App {
     }
 
     fn close_layer(&mut self) {
-        if let Some(mut layer) = self.layer.take() {
-            if layer.overlay.is_drawing() {
-                crate::platform::activate_window(std::mem::take(&mut layer.return_focus));
-            }
-            layer.window.set_visible(false);
+        if let Some(layer) = self.layer.take() {
+            drop_layer(layer);
         }
     }
 
-    fn layer_event(&mut self, event: WindowEvent) {
-        let Some(layer) = self.layer.as_mut() else {
+    // ---- drawing on the live screen ----------------------------------------
+
+    /// The "draw on the screen" shortcut: start drawing on the monitor under
+    /// the pointer, or stop and leave the drawing there.
+    fn toggle_sketch(&mut self, el: &ActiveEventLoop) {
+        if self.covers_screen()
+            || self.capturing
+            || self.settle.is_some()
+            || self.scrolling.is_some()
+            || self.rest_sketches()
+        {
+            return;
+        }
+        // Only one of the two takes the mouse.
+        self.set_drawing(false);
+        let pointer = crate::platform::cursor_pos();
+        let area = |m: &MonitorHandle| {
+            let (p, s) = (m.position(), m.size());
+            RectI::new(p.x, p.y, s.width as i32, s.height as i32)
+        };
+        let Some(monitor) = el
+            .available_monitors()
+            .find(|m| {
+                let a = area(m);
+                pointer
+                    .is_some_and(|(x, y)| x >= a.x && x < a.right() && y >= a.y && y < a.bottom())
+            })
+            .or_else(|| el.primary_monitor())
+            .or_else(|| el.available_monitors().next())
+        else {
+            return;
+        };
+        let native = area(&monitor);
+        self.last_monitor = Some(monitor);
+        if !self.sketches.iter().any(|l| l.native == native) {
+            let Some(layer) = self.open_layer(el, native, None, Vec::new()) else {
+                self.toast(
+                    el,
+                    "Could not draw on the screen".into(),
+                    String::new(),
+                    None,
+                    None,
+                );
+                return;
+            };
+            self.sketches.push(layer);
+        }
+        if let Some(layer) = self.sketches.iter_mut().find(|l| l.native == native) {
+            set_layer_drawing(layer, true);
+        }
+        // A running recording can still be stopped.
+        for win in &self.huds {
+            if matches!(win.hud, Hud::Recording { .. }) {
+                crate::platform::bring_to_top(&win.window);
+            }
+        }
+    }
+
+    /// Stop drawing on the live screen but leave the drawings there. Returns
+    /// whether the user was drawing.
+    fn rest_sketches(&mut self) -> bool {
+        let mut was_drawing = false;
+        for layer in &mut self.sketches {
+            was_drawing |= set_layer_drawing(layer, false);
+        }
+        // Nothing drawn: nothing to keep.
+        for i in (0..self.sketches.len()).rev() {
+            if self.sketches[i].overlay.annotation_count() == 0 {
+                drop_layer(self.sketches.remove(i));
+            }
+        }
+        was_drawing
+    }
+
+    /// Take every drawing off the live screen.
+    fn close_sketches(&mut self) {
+        self.sketches.drain(..).for_each(drop_layer);
+    }
+
+    /// The "remove drawings" shortcut: everything drawn over the screen goes,
+    /// also what was put aside and no longer takes keys, and the markup over
+    /// a running recording.
+    fn clear_drawings(&mut self) {
+        self.close_sketches();
+        if let Some(layer) = self.layer.as_mut() {
+            layer.overlay.activate(overlay::Btn::Clear);
+            layer.markup.set(layer.overlay.markup());
+            draw_layer(layer);
+        }
+    }
+
+    /// Hide the drawings for a moment, or show them again.
+    fn cloak_sketches(&self, on: bool) {
+        for layer in &self.sketches {
+            crate::platform::cloak(&layer.window, on);
+        }
+    }
+
+    /// An event for the recording's layer, or for a drawing on the live
+    /// screen (its index).
+    fn layer_event(&mut self, sketch: Option<usize>, event: WindowEvent) {
+        let layer = match sketch {
+            Some(i) => self.sketches.get_mut(i),
+            None => self.layer.as_mut(),
+        };
+        let Some(layer) = layer else {
             return;
         };
         if matches!(event, WindowEvent::RedrawRequested) {
@@ -1336,6 +2215,10 @@ impl App {
                 };
                 ov.scroll(dy);
             }
+            // Keys still held from the shortcut are not tool keys.
+            WindowEvent::KeyboardInput {
+                is_synthetic: true, ..
+            } => return,
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let key = overlay_key(&event.logical_key);
                 let control_key = matches!(
@@ -1362,13 +2245,18 @@ impl App {
             draw_layer(layer);
         }
         if matches!(layer.overlay.take_outcome(), Some(Outcome::Cancel)) {
-            self.set_drawing(false);
+            match sketch {
+                Some(_) => self.close_sketches(),
+                None => self.set_drawing(false),
+            }
         }
     }
 
     fn start_scrolling(&mut self, el: &ActiveEventLoop, index: usize, native: RectI, rect: RectI) {
         use std::sync::atomic::{AtomicBool, AtomicU32};
         use std::sync::Arc;
+        // A drawing does not scroll along: it would spoil the stitching.
+        self.cloak_sketches(true);
         let stop = Arc::new(AtomicBool::new(false));
         let height = Arc::new(AtomicU32::new(0));
         let (s, h, proxy) = (stop.clone(), height.clone(), self.proxy.clone());
@@ -1412,15 +2300,17 @@ impl App {
             .with_decorations(false)
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_content_protected(self.cfg.hide_from_capture)
             .with_visible(false)
             .with_inner_size(PhysicalSize::new(w, h))
             .with_position(pos);
         #[cfg(windows)]
         {
-            use winit::platform::windows::WindowAttributesExtWindows;
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
             attrs = attrs
                 .with_skip_taskbar(true)
                 .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round)
                 .with_drag_and_drop(false);
         }
         let Ok(window) = el.create_window(attrs) else {
@@ -1566,7 +2456,18 @@ impl App {
                 return;
             }
             WindowEvent::CloseRequested => {
-                self.close_session();
+                target = key_target;
+                session.wins[target].overlay.request_close();
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                if session.wins[idx].floating =>
+            {
+                let win = &mut session.wins[idx];
+                win.overlay.set_scale(win.window.scale_factor() as f32);
+                // The system can end full screen as well.
+                let full = win.window.fullscreen().is_some();
+                win.overlay.set_fullscreen(full);
+                win.window.request_redraw();
                 return;
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -1596,6 +2497,46 @@ impl App {
                 ) {
                     win.overlay
                         .pointer_moved((sx - origin.x) as f32, (sy - origin.y) as f32);
+                }
+                if win.floating && button == Button::Left {
+                    use crate::titlebar::Control;
+                    use overlay::WindowHit;
+                    let hit = win.overlay.window_hit();
+                    if state == ElementState::Pressed {
+                        win.pressed = None;
+                        match hit {
+                            Some(WindowHit::Control(_)) => win.pressed = hit,
+                            Some(WindowHit::Resize(edge)) => {
+                                let _ = win.window.drag_resize_window(edge);
+                            }
+                            Some(WindowHit::Drag) if !win.overlay.is_fullscreen() => {
+                                let _ = win.window.drag_window();
+                            }
+                            _ => {}
+                        }
+                        if hit.is_some() {
+                            return;
+                        }
+                    } else if let Some(pressed) = win.pressed.take() {
+                        // Like any button: it counts where it is let go.
+                        if hit == Some(pressed) {
+                            match pressed {
+                                WindowHit::Control(Control::Minimize) => {
+                                    win.window.set_minimized(true)
+                                }
+                                WindowHit::Control(Control::Fullscreen) => {
+                                    let on = !win.overlay.is_fullscreen();
+                                    self.set_edit_fullscreen(idx, on);
+                                }
+                                WindowHit::Control(Control::Close) => {
+                                    win.overlay.request_close();
+                                    self.after_input(el, idx);
+                                }
+                                _ => {}
+                            }
+                        }
+                        return;
+                    }
                 }
                 win.overlay
                     .pointer_button(button, state == ElementState::Pressed);
@@ -1679,15 +2620,24 @@ impl App {
         match event {
             WindowEvent::RedrawRequested => draw_hud(win),
             WindowEvent::CursorEntered { .. } | WindowEvent::CursorMoved { .. } => {
+                let mut inside = win.pad == 0;
                 if let WindowEvent::CursorMoved { position, .. } = &event {
-                    win.hud.set_pointer(Some(crate::geom::Pt::new(
-                        position.x as f32,
-                        position.y as f32,
-                    )));
+                    let size = win.window.inner_size();
+                    let pad = win.pad as f32;
+                    let p = crate::geom::Pt::new(position.x as f32 - pad, position.y as f32 - pad);
+                    // The shadow around it is not part of it.
+                    inside |= p.x >= 0.0
+                        && p.y >= 0.0
+                        && p.x < size.width as f32 - 2.0 * pad
+                        && p.y < size.height as f32 - 2.0 * pad;
+                    win.hud.set_pointer(inside.then_some(p));
                     win.window.request_redraw();
+                } else if !inside {
+                    // Only the first move tells where the pointer is.
+                    return;
                 }
-                if !win.hovered {
-                    win.hovered = true;
+                if win.hovered != inside {
+                    win.hovered = inside;
                     win.window.request_redraw();
                 }
             }
@@ -1696,6 +2646,8 @@ impl App {
                 win.hud.set_pointer(None);
                 win.window.request_redraw();
             }
+            // A click on the shadow is not meant for the HUD.
+            WindowEvent::MouseInput { .. } if win.pad > 0 && !win.hovered => {}
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
@@ -1704,18 +2656,25 @@ impl App {
                 Hud::Toast {
                     action, pointer, ..
                 } => {
+                    use crate::hud::HudHit;
+                    let Some(p) = pointer else { return };
                     let size = win.window.inner_size();
-                    let hit = pointer.map(|p| {
-                        win.hud
-                            .hit(p, size.width as f32, size.height as f32, win.scale)
-                    });
-                    // The close button only closes; anywhere else opens.
-                    if hit != Some(crate::hud::HudHit::Close) {
-                        if let Some(path) = action {
-                            output::open_path(path);
+                    let pad = 2.0 * win.pad as f32;
+                    let (w, h) = (size.width as f32 - pad, size.height as f32 - pad);
+                    let hit = win.hud.hit(*p, w, h, win.scale);
+                    let mut edit = None;
+                    if let Some(path) = action {
+                        match hit {
+                            HudHit::Close => {}
+                            HudHit::Edit => edit = Some(path.clone()),
+                            HudHit::Folder => crate::platform::reveal(path),
+                            _ => output::open_path(path),
                         }
                     }
                     self.huds.remove(idx);
+                    if let Some(path) = edit {
+                        self.load_edit(path, None);
+                    }
                 }
                 Hud::Countdown { .. } => {
                     self.delay = None;
@@ -1733,10 +2692,9 @@ impl App {
                     ..
                 } => {
                     let size = win.window.inner_size();
-                    let hit = pointer.map(|p| {
-                        win.hud
-                            .hit(p, size.width as f32, size.height as f32, win.scale)
-                    });
+                    let pad = 2.0 * win.pad as f32;
+                    let (w, h) = (size.width as f32 - pad, size.height as f32 - pad);
+                    let hit = pointer.map(|p| win.hud.hit(p, w, h, win.scale));
                     if *saving {
                     } else if hit == Some(crate::hud::HudHit::Draw) {
                         let on = self.layer.as_ref().is_some_and(|l| !l.overlay.is_drawing());
@@ -1786,9 +2744,20 @@ impl App {
             }
         }
         self.huds.retain(|h| h.expires.is_none_or(|t| now < t));
-        for win in &self.huds {
-            if win.hud.frame_interval().is_some() {
-                win.window.request_redraw();
+        for win in &mut self.huds {
+            match &win.surface {
+                // Layered windows are painted directly, at most 60 times a
+                // second however fast the pointer moves.
+                HudSurface::Layer(_) => {
+                    if now.saturating_duration_since(win.drawn) >= Duration::from_millis(16) {
+                        draw_hud(win);
+                    }
+                }
+                HudSurface::Plain(_) => {
+                    if win.hud.frame_interval().is_some() {
+                        win.window.request_redraw();
+                    }
+                }
             }
         }
         if let Some(session) = self.session.as_mut() {
@@ -1799,7 +2768,7 @@ impl App {
                 }
             }
         }
-        if let Some(layer) = self.layer.as_mut() {
+        for layer in self.layer.iter_mut().chain(&mut self.sketches) {
             layer.overlay.tick();
             if layer.overlay.take_dirty() {
                 draw_layer(layer);
@@ -1843,10 +2812,30 @@ impl App {
                 }
             }
         }
-        if let Some(t) = self.layer.as_ref().and_then(|l| l.overlay.next_wakeup()) {
-            consider(t);
+        for layer in self.layer.iter().chain(&self.sketches) {
+            if let Some(t) = layer.overlay.next_wakeup() {
+                consider(t);
+            }
         }
         next
+    }
+
+    /// Quit Krab, unless the edit window has changes: then it asks first.
+    fn quit(&mut self, el: &ActiveEventLoop) {
+        let wins = self.session.iter_mut().flat_map(|s| &mut s.wins);
+        let Some(win) = wins.into_iter().find(|w| w.overlay.has_changes()) else {
+            if self.parked.is_some() {
+                // Under the overlay of a new snip there is an edit window.
+                self.close_session();
+                return self.quit(el);
+            }
+            return el.exit();
+        };
+        win.overlay.request_close();
+        self.quitting = true;
+        win.window.set_minimized(false);
+        win.window.focus_window();
+        win.window.request_redraw();
     }
 
     fn menu(&mut self, el: &ActiveEventLoop, id: &str) {
@@ -1891,6 +2880,8 @@ impl App {
                     ..Request::default()
                 },
             ),
+            "draw" => self.toggle_sketch(el),
+            "clear-drawings" => self.clear_drawings(),
             "folder" => {
                 let dir = self.cfg.save_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -1901,6 +2892,10 @@ impl App {
                 if let Some(t) = &self.tray {
                     t.set_history(&[]);
                 }
+                // Full captures of the pictures just deleted go as well.
+                let limit = self.full_limit();
+                std::thread::spawn(move || crate::full::clean(&crate::full::root(), limit));
+                self.refresh_captures();
             }
             id if id.starts_with("history:") => {
                 let n: usize = id["history:".len()..].parse().unwrap_or(usize::MAX);
@@ -1926,8 +2921,15 @@ impl App {
                 }
             }
             "settings" | "config" => self.open_settings(el),
+            "captures" => {
+                self.open_settings(el);
+                if let Some(sw) = &mut self.settings {
+                    sw.ui.show(settings::CAPTURES);
+                    sw.window.request_redraw();
+                }
+            }
             "update" => self.check_for_updates(),
-            "quit" => el.exit(),
+            "quit" => self.quit(el),
             _ => {}
         }
     }
@@ -2068,6 +3070,38 @@ impl App {
         }
     }
 
+    /// Update screen-capture exclusion on every existing Krab window.
+    fn apply_capture_protection(&self) {
+        let hide = self.cfg.hide_from_capture;
+        for win in self
+            .session
+            .iter()
+            .chain(&self.parked)
+            .flat_map(|s| &s.wins)
+        {
+            win.window.set_content_protected(hide);
+        }
+        for pooled in &self.pool {
+            pooled.window.set_content_protected(hide);
+        }
+        for win in &self.huds {
+            let always = matches!(win.hud, Hud::Recording { .. } | Hud::Scrolling { .. });
+            win.window.set_content_protected(always || hide);
+        }
+        if let Some(layer) = &self.layer {
+            layer.window.set_content_protected(true);
+        }
+        for sketch in &self.sketches {
+            sketch.window.set_content_protected(hide);
+        }
+        for pin in &self.pins {
+            pin.window.set_content_protected(hide);
+        }
+        if let Some(sw) = &self.settings {
+            sw.window.set_content_protected(hide);
+        }
+    }
+
     // ---- settings window ---------------------------------------------------
 
     fn open_settings(&mut self, el: &ActiveEventLoop) {
@@ -2076,30 +3110,15 @@ impl App {
             sw.window.focus_window();
             return;
         }
-        let (w, h) = settings::SIZE;
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut attrs = Window::default_attributes()
-            .with_title("Krab Settings")
-            .with_inner_size(winit::dpi::LogicalSize::new(w, h))
-            // Krab draws its own title bar.
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_visible(false)
-            .with_window_icon(
-                winit::window::Icon::from_rgba(crate::brand::mark_rgba(64, true), 64, 64).ok(),
-            );
-        #[cfg(windows)]
-        {
-            use winit::platform::windows::CornerPreference;
-            use winit::platform::windows::WindowAttributesExtWindows;
-            attrs = attrs
-                .with_undecorated_shadow(true)
-                .with_corner_preference(CornerPreference::Round)
-                .with_taskbar_icon(
-                    winit::window::Icon::from_rgba(crate::brand::mark_rgba(64, true), 64, 64).ok(),
-                )
-                .with_drag_and_drop(false);
+        let (w, mut h) = settings::SIZE;
+        let min = settings::MIN_SIZE;
+        // Lower on a small screen; the pages scroll then.
+        if let Some(m) = el.primary_monitor() {
+            let room = m.size().height as f32 / m.scale_factor() as f32 - 80.0;
+            h = h.min(room).max(min.1);
         }
+        let attrs = own_window_attributes(min, self.cfg.hide_from_capture)
+            .with_inner_size(winit::dpi::LogicalSize::new(w, h));
         let Ok(window) = el.create_window(attrs) else {
             return;
         };
@@ -2111,16 +3130,29 @@ impl App {
         let Ok(surface) = softbuffer::Surface::new(context, window.clone()) else {
             return;
         };
-        let ui = Settings::new(
+        let mut ui = Settings::new(
             self.cfg.clone(),
             self.hotkey_status.clone(),
             crate::platform::autostart::is_enabled(),
             crate::platform::print_screen_opens_snipping_tool(),
         );
+        ui.animate = crate::platform::animations_enabled();
+        // Previews are made one after the other on their own thread.
+        let (thumbs, wanted) = mpsc::channel::<crate::gallery::ThumbKey>();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            for key in wanted {
+                let thumb = crate::gallery::thumb(&key);
+                if proxy.send_event(UserEvent::Thumb(key, thumb)).is_err() {
+                    break;
+                }
+            }
+        });
         let mut sw = SettingsWin {
             window,
             surface,
             ui,
+            thumbs,
         };
         // Created hidden: show it cloaked and uncloak it with its first frame
         // in place, so no white title bar flashes up first.
@@ -2131,6 +3163,7 @@ impl App {
         sw.window.focus_window();
         sw.window.request_redraw();
         self.settings = Some(sw);
+        self.refresh_captures();
         if self.hotkeys.is_none() {
             self.reapply_hotkeys();
         }
@@ -2160,16 +3193,21 @@ impl App {
                 return;
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                // The system can end full screen as well.
+                sw.ui.fullscreen = sw.window.fullscreen().is_some();
                 sw.ui.invalidate();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 sw.ui
                     .pointer_moved(position.x as f32 / scale, position.y as f32 / scale);
-                sw.window.set_cursor(if sw.ui.hovering_control() {
-                    CursorIcon::Pointer
-                } else {
-                    CursorIcon::Default
-                });
+                sw.window
+                    .set_cursor(if let Some(edge) = sw.ui.resize_edge() {
+                        edge.into()
+                    } else if sw.ui.hovering_control() {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    });
             }
             WindowEvent::CursorLeft { .. } => sw.ui.pointer_left(),
             WindowEvent::MouseInput {
@@ -2177,8 +3215,14 @@ impl App {
                 button: MouseButton::Left,
                 ..
             } => {
-                if sw.ui.press().is_some() {
-                    let _ = sw.window.drag_window();
+                match sw.ui.press() {
+                    Some(settings::Action::ResizeWindow(edge)) => {
+                        let _ = sw.window.drag_resize_window(edge);
+                    }
+                    Some(_) => {
+                        let _ = sw.window.drag_window();
+                    }
+                    None => {}
                 }
                 return;
             }
@@ -2187,12 +3231,22 @@ impl App {
                 button: MouseButton::Left,
                 ..
             } => actions = sw.ui.click(),
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Right,
+                ..
+            } => sw.ui.right_click(),
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 48.0,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / scale / 48.0,
                 };
-                sw.ui.scroll(lines);
+                let ctrl = self.key_mods.ctrl || self.key_mods.meta;
+                if ctrl && sw.ui.can_zoom() {
+                    actions = sw.ui.zoom_wheel(lines);
+                } else {
+                    sw.ui.scroll(lines);
+                }
             }
             WindowEvent::ModifiersChanged(m) => {
                 let st = m.state();
@@ -2212,14 +3266,38 @@ impl App {
                 // Windows reports only the release of Print Screen.
                 let pressed = event.state == ElementState::Pressed
                     || (code == KeyCode::PrintScreen && !event.repeat);
-                if !pressed || event.repeat {
+                if !pressed || (event.repeat && !sw.ui.is_typing()) {
                     return;
                 }
-                if !sw.ui.is_recording() && code == KeyCode::Escape {
-                    self.close_settings();
+                if !sw.ui.is_recording() && code == KeyCode::Escape && !sw.ui.step_back() {
+                    if sw.ui.fullscreen {
+                        self.settings_action(settings::Action::ToggleFullscreen);
+                    } else {
+                        self.close_settings();
+                    }
                     return;
                 }
-                actions = sw.ui.key(code, self.key_mods);
+                // Where + and - are depends on the keyboard layout.
+                let zoom = match &event.logical_key {
+                    WinitKey::Character(c) => match c.as_str() {
+                        "+" | "=" => Some(settings::Zoom::In),
+                        "-" => Some(settings::Zoom::Out),
+                        "0" => Some(settings::Zoom::Reset),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let ctrl = (self.key_mods.ctrl && !self.key_mods.alt) || self.key_mods.meta;
+                actions = match zoom {
+                    Some(zoom) if ctrl && sw.ui.can_zoom() => sw.ui.zoom(zoom),
+                    _ => sw.ui.key(code, self.key_mods),
+                };
+                // Ctrl with Alt is AltGr, which does type.
+                let typed = event.text.as_deref().unwrap_or_default();
+                let mods = self.key_mods;
+                if actions.is_empty() && mods.ctrl == mods.alt && !mods.meta {
+                    sw.ui.text_input(typed);
+                }
             }
             _ => return,
         }
@@ -2243,9 +3321,21 @@ impl App {
                     sw.window.set_minimized(true);
                 }
             }
+            Action::ToggleFullscreen => {
+                if let Some(sw) = &mut self.settings {
+                    let on = sw.window.fullscreen().is_none();
+                    set_own_fullscreen(&sw.window, on);
+                    sw.ui.fullscreen = on;
+                }
+            }
             Action::DragWindow => {
                 if let Some(sw) = &self.settings {
                     let _ = sw.window.drag_window();
+                }
+            }
+            Action::ResizeWindow(edge) => {
+                if let Some(sw) = &self.settings {
+                    let _ = sw.window.drag_resize_window(edge);
                 }
             }
             Action::Save => {
@@ -2256,6 +3346,7 @@ impl App {
                     eprintln!("krab: could not save the settings: {e}");
                 }
                 self.reapply_hotkeys();
+                self.apply_capture_protection();
             }
             Action::SuspendHotkeys => {
                 if let Some(h) = &mut self.hotkeys {
@@ -2274,6 +3365,7 @@ impl App {
                         sw.ui.cfg.save_dir = dir.display().to_string();
                     }
                     self.settings_action(Action::Save);
+                    self.refresh_captures();
                 }
             }
             Action::OpenConfigFile => {
@@ -2282,6 +3374,49 @@ impl App {
                 }
             }
             Action::CheckForUpdates => self.check_for_updates(),
+            Action::EditCapture(path, part) => self.load_edit(path, part),
+            Action::OpenFile(path) => output::open_path(&path),
+            Action::Reveal(path) => crate::platform::reveal(&path),
+            Action::CopyCapture(path) => {
+                let copied = crate::history::load(&path).and_then(|img| output::copy_image(&img));
+                if let Some(sw) = &mut self.settings {
+                    sw.ui.notice(match copied {
+                        Ok(()) => "Copied to clipboard".into(),
+                        Err(e) => format!("Could not copy: {e}"),
+                    });
+                }
+            }
+            Action::ShowParts(dir) => {
+                if let Some(sw) = &mut self.settings {
+                    sw.ui.show_parts(crate::full::parts(&dir));
+                }
+            }
+            Action::DeleteCapture(path) => {
+                // Gone from the list at once; the files follow.
+                match crate::platform::trash(&path) {
+                    Ok(()) => {
+                        crate::history::forget(&path);
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            crate::full::remove(&crate::full::root(), &path);
+                            let _ = proxy.send_event(UserEvent::HistoryChanged);
+                        });
+                    }
+                    Err(e) => {
+                        if let Some(sw) = &mut self.settings {
+                            sw.ui.notice(format!("Not deleted. {e}."));
+                        }
+                        self.refresh_captures();
+                    }
+                }
+            }
+            Action::ClearFull => {
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    crate::full::clear(&crate::full::root());
+                    let _ = proxy.send_event(UserEvent::HistoryChanged);
+                });
+            }
             Action::PreviewToast => self.preview_toast = true,
             Action::SetAutostart(on) => {
                 if let Err(e) = crate::platform::autostart::set(on) {
@@ -2353,6 +3488,12 @@ fn draw_settings(sw: &mut SettingsWin) {
     let scale = sw.window.scale_factor() as f32;
     sw.ui.render(&mut buf, size.width, size.height, scale);
     let _ = buf.present();
+    for key in sw.ui.take_wanted() {
+        let _ = sw.thumbs.send(key);
+    }
+    if sw.ui.animating() {
+        sw.window.request_redraw();
+    }
 }
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
@@ -2370,6 +3511,9 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(req) = self.launch.initial.take() {
             self.request(el, req);
         }
+        if self.launch.draw {
+            self.toggle_sketch(el);
+        }
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
@@ -2377,7 +3521,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Captured(result, req) => {
                 self.capturing = false;
                 match *result {
-                    Ok(cap) => self.open_session(el, cap, req),
+                    Ok(cap) => self.open_session(el, cap, req, None),
                     Err(e) => {
                         eprintln!("krab: {e}");
                         self.toast(el, "Screen capture failed".into(), e, None, None);
@@ -2388,6 +3532,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Message(Message::Quit) => el.exit(),
             UserEvent::Message(Message::Ping) => {}
             UserEvent::Message(Message::Settings) => self.open_settings(el),
+            UserEvent::Message(Message::Draw) => self.toggle_sketch(el),
             UserEvent::Message(Message::Updated(path)) => {
                 let path = std::path::PathBuf::from(path);
                 let same = |p: &Path| p.canonicalize().ok();
@@ -2420,7 +3565,9 @@ impl ApplicationHandler<UserEvent> for App {
                         active: true,
                         ..Request::default()
                     },
-                    Some(_) => Request::default(),
+                    Some(Slot::Draw) => return self.toggle_sketch(el),
+                    Some(Slot::ClearDrawings) => return self.clear_drawings(),
+                    Some(Slot::Snip | Slot::SnipAlt) => Request::default(),
                     None => return,
                 };
                 self.request(el, req);
@@ -2428,6 +3575,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Menu(id) => self.menu(el, &id),
             UserEvent::RecordingDone(result) => {
                 self.recorder = None;
+                self.refresh_captures();
                 self.close_layer();
                 self.huds
                     .retain(|h| !matches!(h.hud, Hud::Recording { .. }));
@@ -2466,6 +3614,15 @@ impl ApplicationHandler<UserEvent> for App {
                     Err(e) => self.toast(el, "Could not read text".into(), e, None, None),
                 }
             }
+            UserEvent::Translations(id, result) => {
+                self.busy = self.busy.saturating_sub(1);
+                if let Some(win) = self.asking_overlay(id) {
+                    win.overlay.apply_translations(result);
+                    if win.overlay.take_dirty() {
+                        win.window.request_redraw();
+                    }
+                }
+            }
             UserEvent::Uploaded(result) => {
                 self.busy = self.busy.saturating_sub(1);
                 match result {
@@ -2482,13 +3639,11 @@ impl ApplicationHandler<UserEvent> for App {
                     Err(e) => self.toast(el, "Could not upload".into(), e, None, None),
                 }
             }
-            UserEvent::Redacted(result) => {
-                if let Some(session) = self.session.as_mut() {
-                    if let Some(win) = session.wins.iter_mut().find(|w| w.overlay.has_selection()) {
-                        win.overlay.apply_redactions(result);
-                        if win.overlay.take_dirty() {
-                            win.window.request_redraw();
-                        }
+            UserEvent::Redacted(id, result) => {
+                if let Some(win) = self.asking_overlay(id) {
+                    win.overlay.apply_redactions(result);
+                    if win.overlay.take_dirty() {
+                        win.window.request_redraw();
                     }
                 }
             }
@@ -2496,9 +3651,36 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(t) = &self.tray {
                     t.set_history(&crate::history::list());
                 }
+                self.refresh_captures();
+            }
+            UserEvent::FullSaved => {
+                self.busy = self.busy.saturating_sub(1);
+                self.refresh_captures();
+            }
+            UserEvent::Captures(items, bytes) => {
+                if let Some(sw) = &mut self.settings {
+                    sw.ui.set_captures(items, bytes);
+                    sw.window.request_redraw();
+                }
+            }
+            UserEvent::Thumb(key, thumb) => {
+                if let Some(sw) = &mut self.settings {
+                    sw.ui.set_thumb(key, thumb);
+                    sw.window.request_redraw();
+                }
+            }
+            UserEvent::EditReady(result, origin) => {
+                self.busy = self.busy.saturating_sub(1);
+                match *result {
+                    Ok(start) => self.open_edit(el, start, origin),
+                    Err(e) => {
+                        self.toast(el, "Could not open the capture".into(), e, None, None);
+                    }
+                }
             }
             UserEvent::Scrolled(result) => {
                 self.scrolling = None;
+                self.cloak_sketches(false);
                 self.huds
                     .retain(|h| !matches!(h.hud, Hud::Scrolling { .. }));
                 match result {
@@ -2530,8 +3712,20 @@ impl ApplicationHandler<UserEvent> for App {
             .and_then(|s| s.wins.iter().position(|w| w.window.id() == id))
         {
             self.overlay_event(el, idx, event);
+        } else if let Some(win) = self
+            .parked
+            .iter_mut()
+            .flat_map(|s| &mut s.wins)
+            .find(|w| w.window.id() == id)
+        {
+            // Under the overlay of a new snip: only shown.
+            if event == WindowEvent::RedrawRequested {
+                draw_overlay(win);
+            }
         } else if self.layer.as_ref().is_some_and(|l| l.window.id() == id) {
-            self.layer_event(event);
+            self.layer_event(None, event);
+        } else if let Some(idx) = self.sketches.iter().position(|l| l.window.id() == id) {
+            self.layer_event(Some(idx), event);
         } else if let Some(idx) = self.huds.iter().position(|h| h.window.id() == id) {
             self.hud_event(idx, event);
         } else if self.settings.as_ref().is_some_and(|s| s.window.id() == id) {
@@ -2544,6 +3738,18 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if let Some((kind, img)) = self.pending.take() {
             self.deliver(el, kind, img);
+            // Not every way to finish keeps the snip.
+            self.pending_full = None;
+            if self.quitting {
+                // Krab goes as soon as the message about it is gone.
+                self.close_settings();
+                self.pins.clear();
+                self.close_sketches();
+                if self.session.is_some() {
+                    // Another one was open under it.
+                    self.quit(el);
+                }
+            }
         }
         if std::mem::take(&mut self.preview_toast) {
             let sample = crate::hud::sample_image();
@@ -2561,7 +3767,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         self.tick(el);
-        if (!self.launch.daemon || update::restart_requested().is_some()) && self.idle() {
+        let leaving = !self.launch.daemon || self.quitting || update::restart_requested().is_some();
+        if leaving && self.idle() {
             el.exit();
             return;
         }
@@ -2585,7 +3792,7 @@ mod tray {
             Some(h) => format!("New snip ({})", crate::hotkey::display(h)),
             None => "New snip".into(),
         };
-        vec![
+        let mut list = vec![
             Some(("snip", snip)),
             None,
             Some(("rect", "Rectangle".into())),
@@ -2599,11 +3806,21 @@ mod tray {
             Some(("scroll", "Scrolling capture".into())),
             None,
             Some(("folder", "Open screenshots folder".into())),
+            Some(("captures", "Captures...".into())),
             Some(("settings", "Settings...".into())),
             Some(("update", "Check for updates".into())),
             None,
             Some(("quit", "Quit Krab".into())),
-        ]
+        ];
+        if crate::platform::DRAWS_ON_SCREEN {
+            let record = |e: &Option<(&str, String)>| matches!(e, Some(("record", _)));
+            if let Some(i) = list.iter().position(record) {
+                list.insert(i + 1, Some(("draw", "Draw on the screen".into())));
+                let clear = "Remove drawings from the screen".into();
+                list.insert(i + 2, Some(("clear-drawings", clear)));
+            }
+        }
+        list
     }
 
     /// How many recent snips the tray menu lists.

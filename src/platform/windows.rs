@@ -7,19 +7,24 @@ use crate::geom::RectI;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_CLOAKED,
     DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
-    GdiFlush, GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-    CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW,
-    SRCCOPY,
+    GdiFlush, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, ReleaseDC, SelectObject, BITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+    MONITORINFO, MONITORINFOEXW, SRCCOPY,
 };
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
@@ -28,12 +33,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTT
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetMessagePos, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, ASFW_ANY, GA_ROOTOWNER, GWL_EXSTYLE,
-    PW_RENDERFULLCONTENT, WM_NCACTIVATE, WM_NCDESTROY, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetForegroundWindow, GetMessagePos, GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect,
+    GetWindowTextW, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, ASFW_ANY, GA_ROOTOWNER,
+    GWL_EXSTYLE, PW_RENDERFULLCONTENT, WDA_EXCLUDEFROMCAPTURE, WM_NCACTIVATE, WM_NCDESTROY,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO,
+    DrawIconEx, GetClassLongPtrW, GetCursorInfo, GetIconInfo, GetWindowThreadProcessId,
+    SendMessageTimeoutW, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, GCLP_HICON, GCLP_HICONSM, HICON,
+    ICONINFO, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, WM_GETICON,
 };
 
 const MONITORINFOF_PRIMARY: u32 = 1;
@@ -78,6 +86,38 @@ pub fn attach_console() {
     unsafe {
         AttachConsole(ATTACH_PARENT_PROCESS);
     }
+}
+
+/// Move a file to the recycle bin.
+pub fn trash(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+    if !path.is_absolute() {
+        return Err("not an absolute path".into());
+    }
+    // A list of paths, so it ends with two zeros.
+    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16;
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 || path.exists() {
+        return Err("It may be open in another program".into());
+    }
+    Ok(())
+}
+
+/// Show a file in its folder.
+pub fn reveal(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    // Explorer parses its command line itself and wants exactly these quotes.
+    let _ = std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn();
 }
 
 /// Whether Windows shows animations ("Animation effects" in the
@@ -411,6 +451,10 @@ unsafe extern "system" fn window_cb(hwnd: HWND, data: LPARAM) -> BOOL {
     if ex & WS_EX_TRANSPARENT != 0 {
         return 1; // click-through overlays
     }
+    let mut affinity: u32 = 0;
+    if GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 && affinity == WDA_EXCLUDEFROMCAPTURE {
+        return 1; // hidden from screen capture
+    }
     let mut buf = [0u16; 256];
     let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
     let title = String::from_utf16_lossy(&buf[..n]);
@@ -530,6 +574,191 @@ pub fn capture_window(id: u64) -> Option<WindowImage> {
             h: frame.h as u32,
             px,
         })
+    }
+}
+
+/// The icon of the app a window belongs to: the one the window sets itself,
+/// else the one the Start menu shows for the app, else its program's.
+pub fn window_icon(id: u64) -> Option<WindowImage> {
+    let hwnd = id as usize as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return None;
+        }
+        own_icon(hwnd).and_then(|i| icon_image(i)).or_else(|| {
+            let app = app_id(hwnd).map(|id| format!("shell:AppsFolder\\{id}"));
+            app.and_then(|a| shell_icon(&a))
+                .or_else(|| shell_icon(&program(hwnd)?))
+        })
+    }
+}
+
+unsafe fn own_icon(hwnd: HWND) -> Option<HICON> {
+    // A hung window would not answer.
+    if IsHungAppWindow(hwnd) == 0 {
+        for kind in [ICON_BIG, ICON_SMALL2] {
+            let mut icon = 0usize;
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                kind as WPARAM,
+                0,
+                SMTO_ABORTIFHUNG,
+                100,
+                &mut icon,
+            );
+            if icon != 0 {
+                return Some(icon as HICON);
+            }
+        }
+    }
+    [GCLP_HICON, GCLP_HICONSM]
+        .into_iter()
+        .map(|which| GetClassLongPtrW(hwnd, which))
+        .find(|icon| *icon != 0)
+        .map(|icon| icon as HICON)
+}
+
+/// The pixels of an icon at its own size.
+unsafe fn icon_image(icon: HICON) -> Option<WindowImage> {
+    let mut ii: ICONINFO = zeroed();
+    if GetIconInfo(icon, &mut ii) == 0 {
+        return None;
+    }
+    let mut bm: BITMAP = zeroed();
+    GetObjectW(
+        ii.hbmMask,
+        size_of::<BITMAP>() as i32,
+        &mut bm as *mut BITMAP as *mut c_void,
+    );
+    DeleteObject(ii.hbmMask);
+    if !ii.hbmColor.is_null() {
+        DeleteObject(ii.hbmColor);
+    }
+    let side = bm.bmWidth;
+    if !(1..=256).contains(&side) {
+        return None;
+    }
+    // Old icons have no alpha channel. What differs between the icon on
+    // black and on white is how much shows through it, for any icon.
+    let blit = Blitter::new(side, side).ok()?;
+    let n = (side * side) as usize;
+    let on = |back: u32| {
+        let px = std::slice::from_raw_parts_mut(blit.bits as *mut u32, n);
+        px.fill(back);
+        DrawIconEx(blit.mem, 0, 0, icon, side, side, 0, null_mut(), DI_NORMAL);
+        GdiFlush();
+        px.to_vec()
+    };
+    let (black, white) = (on(0), on(0x00FF_FFFF));
+    let px = black
+        .iter()
+        .zip(&white)
+        .map(|(b, w)| {
+            let green = |p: u32| p >> 8 & 0xFF;
+            let alpha = 255 - green(*w).saturating_sub(green(*b));
+            // Premultiplied: no channel exceeds the alpha.
+            let ch = |shift: u32| (b >> shift & 0xFF).min(alpha) << shift;
+            alpha << 24 | ch(16) | ch(8) | ch(0)
+        })
+        .collect();
+    Some(WindowImage {
+        w: side as u32,
+        h: side as u32,
+        px,
+    })
+}
+
+/// The id Windows knows a Store app's window by.
+fn app_id(hwnd: HWND) -> Option<String> {
+    use windows::Win32::Foundation::{HWND, PROPERTYKEY};
+    use windows::Win32::UI::Shell::PropertiesSystem::{
+        IPropertyStore, SHGetPropertyStoreForWindow,
+    };
+    // PKEY_AppUserModel_ID
+    let key = PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+        pid: 5,
+    };
+    let _com = Com::start();
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(HWND(hwnd)).ok()?;
+        let id = store.GetValue(&key).ok()?.to_string();
+        (!id.is_empty()).then_some(id)
+    }
+}
+
+/// The path of the program that owns a window.
+unsafe fn program(hwnd: HWND) -> Option<String> {
+    let mut pid = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if process.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut n);
+    CloseHandle(process);
+    (ok != 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+/// The icon Explorer shows for `name`, a file or an app.
+fn shell_icon(name: &str) -> Option<WindowImage> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
+    };
+    const SIDE: i32 = 48;
+    let _com = Com::start();
+    unsafe {
+        let item: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&HSTRING::from(name), None).ok()?;
+        let size = SIZE { cx: SIDE, cy: SIDE };
+        let bmp = item.GetImage(size, SIIGBF_ICONONLY).ok()?.0 as HBITMAP;
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = SIDE;
+        info.bmiHeader.biHeight = -SIDE; // top-down
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut px = vec![0u32; (SIDE * SIDE) as usize];
+        let dc = GetDC(null_mut());
+        let lines = GetDIBits(
+            dc,
+            bmp,
+            0,
+            SIDE as u32,
+            px.as_mut_ptr() as *mut c_void,
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(null_mut(), dc);
+        DeleteObject(bmp);
+        (lines == SIDE).then_some(WindowImage {
+            w: SIDE as u32,
+            h: SIDE as u32,
+            px,
+        })
+    }
+}
+
+/// COM on this thread, for as long as it is kept.
+struct Com(bool);
+
+impl Com {
+    fn start() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
     }
 }
 
@@ -849,9 +1078,15 @@ pub fn scroll_wheel_at(at: (i32, i32), notches: i32) -> bool {
     }
 }
 
+/// Whether there can be a [`LayerSurface`], so markup over the live screen.
+pub const DRAWS_ON_SCREEN: bool = true;
+
+/// Whether windows can be excluded from screen recordings and captures.
+pub const HIDES_FROM_CAPTURE: bool = true;
+
 /// A window painted with per-pixel transparency (a layered window) from a
-/// buffer of premultiplied `0xAARRGGBB` pixels: the markup drawn over a
-/// running recording. It lets clicks through to the windows below until
+/// buffer of premultiplied `0xAARRGGBB` pixels: the markup drawn over the
+/// live screen or a running recording. It lets clicks through to the windows below until
 /// [`LayerSurface::set_click_through`] says otherwise.
 pub struct LayerSurface {
     hwnd: HWND,

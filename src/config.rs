@@ -17,6 +17,10 @@ pub struct Config {
     pub hotkey_record: String,
     /// Global hotkey that copies the text in a selected area.
     pub hotkey_text: String,
+    /// Global hotkey that starts and stops drawing on the live screen.
+    pub hotkey_draw: String,
+    /// Global hotkey that takes every drawing off the live screen.
+    pub hotkey_clear_drawings: String,
     /// Stay in the tray / menu bar after the first snip, so the next one
     /// opens instantly and the hotkeys work.
     pub run_in_background: bool,
@@ -52,9 +56,11 @@ pub struct Config {
     pub precapture_windows: bool,
     /// Seconds used by the delay button.
     pub delay_seconds: u32,
+    /// Recording format: mp4 or gif (MP4 supports sound).
+    pub record_format: String,
     /// Frames per second for screen recordings.
     pub record_fps: u32,
-    /// Sound in recordings: off, system, mic or both (needs ffmpeg).
+    /// Sound in recordings: off, system, mic or both (MP4 only).
     pub record_audio: String,
     /// Show the mouse pointer in recordings.
     pub record_cursor: bool,
@@ -64,6 +70,18 @@ pub struct Config {
     pub record_encoder: String,
     /// What the colour picker copies: hex, rgb or hsl.
     pub color_format: String,
+    /// What text in a snip is translated to (a code from `ocr::LANGUAGES`).
+    pub translate_language: String,
+    /// The settings window shows its navigation as icons only.
+    pub settings_rail: bool,
+    /// Show the captures as "grid" or "list".
+    pub captures_view: String,
+    /// How wide the pictures in the grid are, at least.
+    pub captures_size: u32,
+    /// Beta: keep all monitors and windows with every snip.
+    pub full_captures: bool,
+    /// How many gigabytes they may take up.
+    pub full_captures_gb: u32,
     /// Keep a list of recent snips in the tray menu.
     pub history: bool,
     /// Put new snips on a background with padding and a shadow.
@@ -74,6 +92,11 @@ pub struct Config {
     pub color: String,
     /// Install new versions automatically (checked once a day).
     pub auto_update: bool,
+    /// Restart the background instance after an unexpected Rust panic.
+    /// Start the background instance again when it crashed.
+    pub restart_on_crash: bool,
+    /// Hide all Krab windows from screen recordings, screen sharing and screenshots.
+    pub hide_from_capture: bool,
 }
 
 impl Default for Config {
@@ -84,6 +107,8 @@ impl Default for Config {
             hotkey_active: default_hotkey_active().into(),
             hotkey_record: default_hotkey_record().into(),
             hotkey_text: default_hotkey_text().into(),
+            hotkey_draw: default_hotkey_draw().into(),
+            hotkey_clear_drawings: default_hotkey_clear_drawings().into(),
             run_in_background: true,
             default_mode: "rect".into(),
             after_capture: "edit".into(),
@@ -101,17 +126,26 @@ impl Default for Config {
             loupe: true,
             precapture_windows: true,
             delay_seconds: 3,
+            record_format: "mp4".into(),
             record_fps: 30,
             record_audio: "off".into(),
             record_cursor: true,
             record_clicks: false,
             record_encoder: "auto".into(),
             color_format: "hex".into(),
+            translate_language: "de".into(),
+            settings_rail: false,
+            captures_view: "grid".into(),
+            captures_size: 140,
+            full_captures: false,
+            full_captures_gb: 5,
             history: true,
             frame: false,
             frame_colors: "#F46623, #7B2FF7".into(),
             color: theme::PALETTE[0].to_hex_string(),
             auto_update: true,
+            restart_on_crash: true,
+            hide_from_capture: false,
         }
     }
 }
@@ -147,6 +181,25 @@ fn default_hotkey_text() -> &'static str {
         ""
     } else {
         "Alt+Shift+T"
+    }
+}
+
+/// Only where [`crate::platform::DRAWS_ON_SCREEN`]: elsewhere the keys stay
+/// free for other programs.
+fn default_hotkey_draw() -> &'static str {
+    if crate::platform::DRAWS_ON_SCREEN {
+        "Alt+Shift+D"
+    } else {
+        ""
+    }
+}
+
+/// Only where there are drawings to remove, like [`default_hotkey_draw`].
+fn default_hotkey_clear_drawings() -> &'static str {
+    if crate::platform::DRAWS_ON_SCREEN {
+        "Alt+Shift+C"
+    } else {
+        ""
     }
 }
 
@@ -197,6 +250,9 @@ impl Config {
         self.jpeg_quality = self.jpeg_quality.clamp(10, 100);
         self.border_width = self.border_width.clamp(1, 32);
         self.delay_seconds = self.delay_seconds.clamp(1, 60);
+        self.record_format = crate::record::Format::parse(&self.record_format)
+            .as_str()
+            .into();
         self.record_fps = self.record_fps.clamp(1, 60);
         self.record_audio = crate::audio::Source::parse(&self.record_audio)
             .as_str()
@@ -211,6 +267,18 @@ impl Config {
             "hsl" => "hsl".into(),
             _ => "hex".into(),
         };
+        let language = self.translate_language.trim();
+        self.translate_language = crate::ocr::LANGUAGES
+            .iter()
+            .find(|(code, _)| code.eq_ignore_ascii_case(language))
+            .map_or("de", |(code, _)| code)
+            .into();
+        if self.captures_view != "list" {
+            self.captures_view = "grid".into();
+        }
+        let (min, max) = crate::settings::TILE_SIZES;
+        self.captures_size = self.captures_size.clamp(min, max);
+        self.full_captures_gb = self.full_captures_gb.clamp(1, 1000);
         self.toast_position = crate::hud::ToastPos::parse(&self.toast_position)
             .key()
             .into();
@@ -245,14 +313,22 @@ impl Config {
              # after_capture:   \"edit\" (annotate in place) or \"copy\" (copy immediately)\n\
              # default_mode:    rect | freeform | window | full\n\
              # file_format:     png | jpg | bmp | gif\n\
-             # record_audio:    off | system | mic | both (MP4 recordings, needs ffmpeg)\n\
+             # record_format:   mp4 | gif (MP4 supports sound)\n\
+             # record_audio:    off | system | mic | both (MP4 recordings)\n\
              # record_encoder:  auto (graphics card when possible) | software\n\
              # color_format:    hex | rgb | hsl (what the colour picker copies)\n\
+             # translate_language: de | en | fr | es | zh-CN ... (what text is translated to)\n\
              # toast_position:  top-left | top-center | top-right | bottom-left | bottom-center | bottom-right\n\
              # toast_size:      small | medium | large (how big notifications are)\n\
              # frame_colors:   two colours for the background of framed snips\n\
              # precapture_windows: true keeps covered windows as they were when the snip started\n\
-             # auto_update:     true installs new versions automatically, false only via `krab --update`\n\n{body}"
+             # auto_update:     true installs new versions automatically, false only via `krab --update`\n\
+             # captures_view:   grid | list (the Captures page in the settings)\n\
+             # captures_size:   104 to 600, how wide the pictures in the grid are\n\
+             # full_captures:   true keeps everything on screen with every snip, to edit it again (beta)\n\
+             # full_captures_gb: how much space that may take up\n\
+             # restart_on_crash: true restarts Krab after an unexpected crash\n\
+             # hide_from_capture: true hides all Krab windows from screen recordings and captures\n\n{body}"
         )
     }
 

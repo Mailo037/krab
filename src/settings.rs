@@ -4,26 +4,63 @@
 //! pixels and [`Action`]s out - so it can be tested without a window. Every
 //! change is applied immediately; there is no OK / Cancel.
 
+mod captures;
+
 use crate::config::Config;
 use crate::geom::{Pt, RectF};
 use crate::gfx::icons::{self, Icon};
-use crate::gfx::{text, theme, Canvas, Color};
-use crate::hotkey::{self, Mods, Recorded, Slot, Status};
+use crate::gfx::{push_rrect, rrect_path, text, theme, Canvas, Color};
+use crate::hotkey::{self, Mods, Recorded, Slot};
 use crate::hud::ellipsize;
+use crate::titlebar::{self, Control};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tiny_skia::{FillRule, PathBuilder, Transform};
 use winit::keyboard::KeyCode;
+use winit::window::ResizeDirection;
+
+pub use captures::Zoom;
+use captures::{CapHit, Captures, Popup};
 
 /// Logical size of the window.
-pub const SIZE: (f32, f32) = (540.0, 640.0);
+pub const SIZE: (f32, f32) = (680.0, 500.0);
 
-const PAD: f32 = 22.0;
-const HEADER: f32 = 42.0;
-const SECTION_GAP: f32 = 24.0;
-const CARD_RADIUS: f32 = 12.0;
+/// Smallest logical size: pages scroll when they are cut off, but a row never
+/// gets too narrow for its controls.
+pub const MIN_SIZE: (f32, f32) = (SIZE.0, 240.0);
 
+/// How wide the pictures of the captures page can be made, at least.
+pub const TILE_SIZES: (u32, u32) = (104, 600);
+
+/// Pages that are opened from elsewhere (index into `Settings::pages`).
+pub const CAPTURES: usize = 0;
+const SHORTCUTS: usize = 1;
+
+/// Height of the search field with the space below it.
+const SEARCH: f32 = 38.0;
+/// Width of the navigation, open and as icons only.
+const SIDE: f32 = 176.0;
+const RAIL: f32 = 60.0;
+/// How long the navigation takes to open or close.
+const SLIDE: Duration = Duration::from_millis(220);
+/// Space between the panel and the window edge.
+const MARGIN: f32 = 12.0;
+/// Height of the soft edge where scrolled content is cut off.
+const FADE: f32 = 24.0;
+/// The one corner radius, and the small one for key caps.
+const RADIUS: f32 = 10.0;
+/// The panel that holds a page.
+const PANEL_RADIUS: f32 = 16.0;
+const RADIUS_SM: f32 = 6.0;
+const HEADER: f32 = titlebar::HEIGHT;
+
+const TIP: Color = Color::rgb(0x3A, 0x3B, 0x42);
 const CARD: Color = Color::rgb(0x25, 0x26, 0x2C);
+const POPUP: Color = Color::rgb(0x2E, 0x2F, 0x36);
 const CONTROL: Color = Color::rgba(255, 255, 255, 16);
-const CONTROL_HOVER: Color = Color::rgba(255, 255, 255, 30);
-const OK: Color = Color::rgb(0x4C, 0xD9, 0x64);
+const CONTROL_HOVER: Color = titlebar::HOVER;
+/// The picked option of a choice: light, so orange stays for switches.
+const SELECTED: Color = Color::rgba(255, 255, 255, 46);
 
 /// What the app has to do after an input.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,9 +78,24 @@ pub enum Action {
     PreviewToast,
     SetAutostart(bool),
     DisableWindowsSnipping,
+    /// Open a capture in the overlay again, all of it or one part.
+    EditCapture(PathBuf, Option<crate::full::Part>),
+    OpenFile(PathBuf),
+    /// Show a file in its folder.
+    Reveal(PathBuf),
+    CopyCapture(PathBuf),
+    DeleteCapture(PathBuf),
+    /// List what is in the full capture in this folder (see `show_parts`).
+    ShowParts(PathBuf),
+    /// Delete all full captures.
+    ClearFull,
     /// The title bar was grabbed: let the system move the window.
     DragWindow,
+    /// An edge of the window was grabbed: let the system resize it.
+    ResizeWindow(ResizeDirection),
     Minimize,
+    /// Fill the whole screen, or stop doing so.
+    ToggleFullscreen,
     Close,
 }
 
@@ -62,6 +114,9 @@ enum Toggle {
     History,
     RecordCursor,
     RecordClicks,
+    RestartOnCrash,
+    HideFromCapture,
+    FullCaptures,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,9 +125,12 @@ enum Choice {
     Format,
     Mode,
     ColorFormat,
+    TranslateLanguage,
+    RecordFormat,
     Audio,
     Encoder,
     ToastSize,
+    FullSize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +145,20 @@ enum Hit {
     OpenConfig,
     CheckUpdates,
     DisableWinSnip,
+    /// An entry of the navigation on the left.
+    Nav(usize),
+    /// Show the navigation with its labels, or as icons only.
+    Sidebar,
+    Search,
+    ClearSearch,
+    /// Delete all full captures (asks first).
+    ClearFull,
+    /// The button of a choice that opens a list.
+    Options(Choice),
+    /// Something on the captures page, or on top of the window.
+    Capture(CapHit),
     Minimize,
+    Fullscreen,
     Close,
 }
 
@@ -105,6 +176,7 @@ const MODES: [(&str, &str); 4] = [
     ("freeform", "Freeform"),
 ];
 const COLOR_FORMATS: [(&str, &str); 3] = [("hex", "HEX"), ("rgb", "RGB"), ("hsl", "HSL")];
+const RECORD_FORMATS: [(&str, &str); 2] = [("mp4", "MP4"), ("gif", "GIF")];
 const AUDIO: [(&str, &str); 4] = [
     ("off", "Off"),
     ("system", "Computer"),
@@ -115,6 +187,13 @@ const ENCODERS: [(&str, &str); 2] = [("auto", "Graphics card"), ("software", "CP
 const TOAST_SIZES: [(&str, &str); 3] =
     [("small", "Small"), ("medium", "Medium"), ("large", "Large")];
 
+const FULL_SIZES: [(&str, &str); 4] = [
+    ("1", "1 GB"),
+    ("5", "5 GB"),
+    ("20", "20 GB"),
+    ("100", "100 GB"),
+];
+
 impl Choice {
     fn options(self) -> &'static [(&'static str, &'static str)] {
         match self {
@@ -122,9 +201,12 @@ impl Choice {
             Choice::Format => &FORMATS,
             Choice::Mode => &MODES,
             Choice::ColorFormat => &COLOR_FORMATS,
+            Choice::TranslateLanguage => &crate::ocr::LANGUAGES,
+            Choice::RecordFormat => &RECORD_FORMATS,
             Choice::Audio => &AUDIO,
             Choice::Encoder => &ENCODERS,
             Choice::ToastSize => &TOAST_SIZES,
+            Choice::FullSize => &FULL_SIZES,
         }
     }
 
@@ -140,9 +222,15 @@ impl Choice {
             Choice::Format => &cfg.file_format,
             Choice::Mode => &cfg.default_mode,
             Choice::ColorFormat => &cfg.color_format,
+            Choice::TranslateLanguage => &cfg.translate_language,
+            Choice::RecordFormat => &cfg.record_format,
             Choice::Audio => &cfg.record_audio,
             Choice::Encoder => &cfg.record_encoder,
             Choice::ToastSize => &cfg.toast_size,
+            Choice::FullSize => {
+                let gb = cfg.full_captures_gb.to_string();
+                FULL_SIZES.iter().find(|o| o.0 == gb).map_or("", |o| o.0)
+            }
         }
     }
 
@@ -152,10 +240,18 @@ impl Choice {
             Choice::Format => cfg.file_format = v.into(),
             Choice::Mode => cfg.default_mode = v.into(),
             Choice::ColorFormat => cfg.color_format = v.into(),
+            Choice::TranslateLanguage => cfg.translate_language = v.into(),
+            Choice::RecordFormat => cfg.record_format = v.into(),
             Choice::Audio => cfg.record_audio = v.into(),
             Choice::Encoder => cfg.record_encoder = v.into(),
             Choice::ToastSize => cfg.toast_size = v.into(),
+            Choice::FullSize => cfg.full_captures_gb = v.parse().unwrap_or(5),
         }
+    }
+
+    /// Too many options for buttons side by side.
+    fn is_long(self) -> bool {
+        self.options().len() > 6
     }
 }
 
@@ -187,6 +283,9 @@ impl Toggle {
             Toggle::RecordCursor => "Show the mouse pointer",
             Toggle::RecordClicks => "Highlight the pointer and clicks",
             Toggle::AutoUpdate => "Install updates automatically",
+            Toggle::RestartOnCrash => "Restart automatically after a crash",
+            Toggle::HideFromCapture => "Hide Krab from screen capture",
+            Toggle::FullCaptures => "Full captures",
         }
     }
 }
@@ -200,17 +299,95 @@ enum Row {
     Folder,
     /// Where notifications appear: a small screen with six spots.
     ToastPosition,
+    /// The space full captures use.
+    FullSpace,
     About,
 }
 
 impl Row {
+    /// Every word the row can be found by.
+    fn words(&self) -> String {
+        match self {
+            Row::Shortcut(slot) => format!("{} shortcut hotkey key", slot.label()),
+            Row::WindowsSnipping => "windows snipping tool print screen".into(),
+            Row::Choice(c, label) => {
+                let options: Vec<&str> = c.options().iter().map(|o| o.1).collect();
+                let more = match c {
+                    Choice::TranslateLanguage => "language translation",
+                    Choice::Format => "type",
+                    Choice::RecordFormat => "video recording mp4 gif",
+                    Choice::Audio => "audio microphone",
+                    Choice::Encoder => "gpu encoder",
+                    Choice::ColorFormat => "color",
+                    Choice::FullSize => "full captures storage disk",
+                    _ => "",
+                };
+                format!("{label} {more} {}", options.join(" "))
+            }
+            Row::Toggle(t) => {
+                let more = match t {
+                    Toggle::FullCaptures => "beta windows screens edit again",
+                    Toggle::Autostart => "autostart startup boot",
+                    Toggle::Loupe => "color zoom",
+                    Toggle::RecordCursor => "cursor",
+                    Toggle::HideFromCapture => {
+                        "recording screen share screenshot privacy invisible overlay pin toast settings"
+                    }
+                    _ => "",
+                };
+                format!("{} {more}", t.label())
+            }
+            Row::Folder => "save to folder location path".into(),
+            Row::ToastPosition => "position corner".into(),
+            Row::FullSpace => "full captures storage disk delete".into(),
+            Row::About => "version config file check for updates".into(),
+        }
+    }
+
     fn height(&self) -> f32 {
         match self {
-            Row::Shortcut(_) | Row::WindowsSnipping | Row::Folder | Row::About => 58.0,
-            Row::Choice(..) => 52.0,
-            Row::Toggle(_) => 46.0,
-            Row::ToastPosition => 128.0,
+            Row::ToastPosition => 120.0,
+            _ => 48.0,
         }
+    }
+}
+
+/// What a page is made of, top to bottom.
+enum Line {
+    /// The page the rows below were found on.
+    Title(&'static str),
+    Row(Row),
+    Gap,
+}
+
+impl Line {
+    fn height(&self) -> f32 {
+        match self {
+            Line::Title(_) => 28.0,
+            Line::Row(row) => row.height(),
+            Line::Gap => 12.0,
+        }
+    }
+}
+
+/// A scrollable column.
+#[derive(Clone, Copy, Debug, Default)]
+struct Scroll {
+    pos: f32,
+    /// Height of everything in it, and of the part that is visible.
+    content: f32,
+    view: f32,
+}
+
+impl Scroll {
+    fn max(&self) -> f32 {
+        (self.content - self.view).max(0.0)
+    }
+
+    fn set(&mut self, content: f32, view: f32) {
+        self.content = content;
+        self.view = view;
+        self.pos = self.pos.clamp(0.0, self.max());
     }
 }
 
@@ -226,15 +403,30 @@ pub struct Settings {
     recording: Option<Slot>,
     pending: String,
     reject: Option<&'static str>,
-    scroll: f32,
     /// Logical pointer position in window coordinates.
     pointer: Option<Pt>,
     view: (f32, f32),
     hits: Vec<(RectF, Hit)>,
-    /// Window buttons in the title bar (not scrolled).
+    /// Window buttons in the title bar.
     title_hits: Vec<(RectF, Hit)>,
-    content_h: f32,
     dirty: bool,
+    /// Slide the navigation instead of switching at once.
+    pub animate: bool,
+    /// The window fills the whole screen.
+    pub fullscreen: bool,
+    /// 0 = navigation open, 1 = icons only; in between while it slides.
+    slide: f32,
+    /// When `slide` last moved; `None` while it rests.
+    slide_at: Option<Instant>,
+    /// How far the page and the navigation are scrolled.
+    page_scroll: Scroll,
+    nav_scroll: Scroll,
+    /// The open page (index into [`Settings::pages`]).
+    nav: usize,
+    /// What is typed into the search field, and whether keys go there.
+    query: String,
+    typing: bool,
+    captures: Captures,
 }
 
 impl Settings {
@@ -244,6 +436,7 @@ impl Settings {
         autostart: bool,
         windows_snipping: bool,
     ) -> Self {
+        let slide = if cfg.settings_rail { 1.0 } else { 0.0 };
         Settings {
             cfg,
             status,
@@ -253,14 +446,33 @@ impl Settings {
             recording: None,
             pending: String::new(),
             reject: None,
-            scroll: 0.0,
             pointer: None,
             view: SIZE,
             hits: Vec::new(),
             title_hits: Vec::new(),
-            content_h: 0.0,
             dirty: true,
+            animate: false,
+            fullscreen: false,
+            slide,
+            slide_at: None,
+            page_scroll: Scroll::default(),
+            nav_scroll: Scroll::default(),
+            nav: SHORTCUTS,
+            query: String::new(),
+            typing: false,
+            captures: Captures::default(),
         }
+    }
+
+    /// Open one page.
+    pub fn show(&mut self, page: usize) {
+        self.nav = page;
+        self.query.clear();
+        self.typing = false;
+        self.close_popup();
+        self.close_parts();
+        self.page_scroll.pos = 0.0;
+        self.dirty = true;
     }
 
     pub fn is_recording(&self) -> bool {
@@ -277,66 +489,114 @@ impl Settings {
 
     /// Whether the pointer is over something clickable.
     pub fn hovering_control(&self) -> bool {
-        self.hover().is_some()
+        !matches!(
+            self.hover(),
+            None | Some(Hit::Capture(CapHit::Dismiss | CapHit::Entry(usize::MAX)))
+        )
     }
 
-    fn rows(&self) -> Vec<(&'static str, Vec<Row>)> {
-        let mut shortcuts: Vec<Row> = Slot::ALL.iter().map(|s| Row::Shortcut(*s)).collect();
+    /// The pages of the navigation; rows that belong together form a group.
+    fn pages(&self) -> Vec<(&'static str, Icon, Vec<Vec<Row>>)> {
+        let mut shortcuts = vec![
+            vec![
+                Row::Shortcut(Slot::Snip),
+                Row::Shortcut(Slot::SnipAlt),
+                Row::Shortcut(Slot::Active),
+            ],
+            vec![Row::Shortcut(Slot::Record), Row::Shortcut(Slot::Text)],
+        ];
+        if crate::platform::DRAWS_ON_SCREEN {
+            shortcuts[1].push(Row::Shortcut(Slot::Draw));
+            shortcuts[1].push(Row::Shortcut(Slot::ClearDrawings));
+        }
         let uses_print = Slot::ALL
             .iter()
             .any(|s| s.get(&self.cfg).eq_ignore_ascii_case("PrintScreen"));
         if self.windows_snipping && uses_print {
-            shortcuts.push(Row::WindowsSnipping);
+            shortcuts.push(vec![Row::WindowsSnipping]);
         }
-        let mut snipping = vec![
-            Row::Choice(Choice::Mode, "Start with"),
-            Row::Toggle(Toggle::Loupe),
-        ];
+        let mut live = vec![Row::Toggle(Toggle::Loupe)];
         if crate::platform::RENDERS_WINDOWS {
-            snipping.push(Row::Toggle(Toggle::Precapture));
+            live.push(Row::Toggle(Toggle::Precapture));
         }
-        snipping.push(Row::Choice(Choice::ColorFormat, "Colour picker copies"));
-        let mut notifications = vec![Row::Toggle(Toggle::Notifications)];
+        let mut full = vec![Row::Toggle(Toggle::FullCaptures)];
+        if self.cfg.full_captures {
+            full.push(Row::Choice(Choice::FullSize, "Use at most"));
+        }
+        if self.cfg.full_captures || self.captures.full_bytes > 0 {
+            full.push(Row::FullSpace);
+        }
+        let mut notifications = vec![vec![Row::Toggle(Toggle::Notifications)]];
         // Linux shows the desktop's own notifications instead.
         if !cfg!(target_os = "linux") && self.cfg.notifications {
-            notifications.push(Row::ToastPosition);
-            notifications.push(Row::Choice(Choice::ToastSize, "Size"));
+            notifications.push(vec![
+                Row::ToastPosition,
+                Row::Choice(Choice::ToastSize, "Size"),
+            ]);
         }
         vec![
-            ("Shortcuts", shortcuts),
+            ("Captures", Icon::Grid, Vec::new()),
+            ("Shortcuts", Icon::Keyboard, shortcuts),
+            (
+                "Snipping",
+                Icon::ModeRect,
+                vec![
+                    vec![
+                        Row::Choice(Choice::Mode, "Start with"),
+                        Row::Choice(Choice::ColorFormat, "Colour picker copies"),
+                        Row::Choice(Choice::TranslateLanguage, "Translate to"),
+                    ],
+                    live,
+                    full,
+                ],
+            ),
             (
                 "After a snip",
+                Icon::Copy,
                 vec![
-                    Row::Choice(Choice::AfterCapture, "When an area is selected"),
-                    Row::Toggle(Toggle::Copy),
-                    Row::Toggle(Toggle::AutoSave),
-                    Row::Folder,
-                    Row::Choice(Choice::Format, "File format"),
-                    Row::Toggle(Toggle::Border),
-                    Row::Toggle(Toggle::Frame),
-                    Row::Toggle(Toggle::History),
+                    vec![
+                        Row::Choice(Choice::AfterCapture, "When an area is selected"),
+                        Row::Toggle(Toggle::Copy),
+                    ],
+                    vec![
+                        Row::Toggle(Toggle::AutoSave),
+                        Row::Folder,
+                        Row::Choice(Choice::Format, "File format"),
+                    ],
+                    vec![
+                        Row::Toggle(Toggle::Border),
+                        Row::Toggle(Toggle::Frame),
+                        Row::Toggle(Toggle::History),
+                    ],
                 ],
             ),
-            ("Notifications", notifications),
-            ("Snipping", snipping),
-            (
-                "Recording",
+            ("Recording", Icon::Video, {
+                let mut format = vec![Row::Choice(Choice::RecordFormat, "Format")];
+                if self.cfg.record_format != "gif" {
+                    format.push(Row::Choice(Choice::Audio, "Sound"));
+                    format.push(Row::Choice(Choice::Encoder, "Encode with"));
+                }
                 vec![
-                    Row::Choice(Choice::Audio, "Sound"),
-                    Row::Toggle(Toggle::RecordCursor),
-                    Row::Toggle(Toggle::RecordClicks),
-                    Row::Choice(Choice::Encoder, "Encode with"),
-                ],
-            ),
-            (
-                "App",
-                vec![
+                    format,
+                    vec![
+                        Row::Toggle(Toggle::RecordCursor),
+                        Row::Toggle(Toggle::RecordClicks),
+                    ],
+                ]
+            }),
+            ("Notifications", Icon::Bell, notifications),
+            ("App", Icon::Sliders, {
+                let mut app = vec![
                     Row::Toggle(Toggle::Background),
                     Row::Toggle(Toggle::Autostart),
                     Row::Toggle(Toggle::AutoUpdate),
-                    Row::About,
-                ],
-            ),
+                    Row::Toggle(Toggle::RestartOnCrash),
+                ];
+                if crate::platform::HIDES_FROM_CAPTURE {
+                    app.push(Row::Toggle(Toggle::HideFromCapture));
+                }
+                vec![app, vec![Row::About]]
+            }),
         ]
     }
 
@@ -352,6 +612,9 @@ impl Settings {
             Toggle::Background => c.run_in_background,
             Toggle::Autostart => self.autostart,
             Toggle::AutoUpdate => c.auto_update,
+            Toggle::RestartOnCrash => c.restart_on_crash,
+            Toggle::HideFromCapture => c.hide_from_capture,
+            Toggle::FullCaptures => c.full_captures,
             Toggle::Frame => c.frame,
             Toggle::History => c.history,
             Toggle::RecordCursor => c.record_cursor,
@@ -359,14 +622,64 @@ impl Settings {
         }
     }
 
-    fn max_scroll(&self) -> f32 {
-        (self.content_h - (self.view.1 - HEADER)).max(0.0)
+    /// Width of the navigation right now.
+    fn side(&self) -> f32 {
+        // The labels fade out first (see `render`), then the width moves.
+        let t = ((self.slide - 0.25) / 0.75).clamp(0.0, 1.0);
+        SIDE + (RAIL - SIDE) * t * t * (3.0 - 2.0 * t)
+    }
+
+    /// The rows every word of the search is found in, by page.
+    fn found(&self) -> Vec<(&'static str, Vec<Row>)> {
+        let query = self.query.to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        self.pages()
+            .into_iter()
+            .map(|(page, _, groups)| {
+                let rows = groups.into_iter().flatten().filter(|row| {
+                    let text = format!("{page} {}", row.words()).to_lowercase();
+                    words.iter().all(|w| text.contains(w))
+                });
+                (page, rows.collect::<Vec<Row>>())
+            })
+            .filter(|(_, rows)| !rows.is_empty())
+            .collect()
+    }
+
+    /// Whether something moves or fades: keep painting.
+    pub fn animating(&self) -> bool {
+        self.slide_at.is_some() || self.popup_fading()
+    }
+
+    fn advance_slide(&mut self) {
+        let Some(at) = self.slide_at else {
+            return;
+        };
+        let now = Instant::now();
+        let step = (now - at).as_secs_f32() / SLIDE.as_secs_f32();
+        let goal = if self.cfg.settings_rail { 1.0 } else { 0.0 };
+        self.slide += (goal - self.slide).clamp(-step, step);
+        self.slide_at = (self.slide != goal).then_some(now);
+    }
+
+    fn toggle_sidebar(&mut self) -> Action {
+        self.cfg.settings_rail = !self.cfg.settings_rail;
+        if self.animate {
+            self.slide_at.get_or_insert_with(Instant::now);
+        } else {
+            self.slide = if self.cfg.settings_rail { 1.0 } else { 0.0 };
+        }
+        self.dirty = true;
+        Action::Save
     }
 
     // ---- input -------------------------------------------------------------
 
     fn hover(&self) -> Option<Hit> {
         let p = self.pointer?;
+        if let Some(hit) = self.popup_hover(p) {
+            return Some(hit);
+        }
         let hits = if p.y < HEADER {
             &self.title_hits
         } else {
@@ -382,6 +695,7 @@ impl Settings {
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
         let before = self.hover();
         self.pointer = Some(Pt::new(x, y));
+        self.drop_pick();
         if self.hover() != before {
             self.dirty = true;
         }
@@ -394,19 +708,97 @@ impl Settings {
         self.pointer = None;
     }
 
+    /// The wheel moves what is under the pointer: the navigation or the page.
     pub fn scroll(&mut self, lines: f32) {
-        let before = self.scroll;
-        self.scroll = (self.scroll - lines * 48.0).clamp(0.0, self.max_scroll());
-        if self.scroll != before {
+        if self.scroll_popup(lines) {
+            return;
+        }
+        let side = self.side();
+        let s = match self.pointer {
+            Some(p) if p.x < side => &mut self.nav_scroll,
+            _ => &mut self.page_scroll,
+        };
+        let to = (s.pos - lines * 48.0).clamp(0.0, s.max());
+        if to != s.pos {
+            s.pos = to;
             self.dirty = true;
         }
     }
 
-    /// Left button pressed: a press on the title bar (outside its buttons)
+    /// The window edge under the pointer, if any.
+    pub fn resize_edge(&self) -> Option<ResizeDirection> {
+        let p = self.pointer.filter(|_| !self.fullscreen)?;
+        let (w, h) = self.view;
+        titlebar::edge_at(p, w, h)
+    }
+
+    /// Left button pressed: a press on a window edge starts resizing, one on
+    /// the title bar (outside its buttons)
     /// starts moving the window.
     pub fn press(&mut self) -> Option<Action> {
         let p = self.pointer?;
-        (p.y < HEADER && self.hover().is_none()).then_some(Action::DragWindow)
+        if let Some(edge) = self.resize_edge() {
+            return Some(Action::ResizeWindow(edge));
+        }
+        let bar = p.y < HEADER && !self.fullscreen;
+        (bar && self.hover().is_none()).then_some(Action::DragWindow)
+    }
+
+    /// Whether keys go to a search field.
+    pub fn is_typing(&self) -> bool {
+        self.typing || self.is_finding()
+    }
+
+    /// Typed text: it goes into the search, wherever the window is.
+    pub fn text_input(&mut self, text: &str) {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if self.is_finding() && !text.is_empty() {
+            return self.find_input(&text);
+        }
+        if self.recording.is_some() || self.captures.popup.is_some() {
+            return;
+        }
+        if text.is_empty() || (self.query.is_empty() && text.trim().is_empty()) {
+            return;
+        }
+        self.query.push_str(&text);
+        self.typing = true;
+        self.page_scroll.pos = 0.0;
+        self.dirty = true;
+    }
+
+    /// Escape: close what is open on top or go back one step. False when
+    /// there is nothing left to close but the window.
+    pub fn step_back(&mut self) -> bool {
+        if self.close_popup() {
+            return true;
+        }
+        if self.typing || !self.query.is_empty() {
+            self.typing = false;
+            self.query.clear();
+            self.page_scroll.pos = 0.0;
+            return true;
+        }
+        self.close_parts()
+    }
+
+    fn choose(&mut self, choice: Choice, i: usize) -> Vec<Action> {
+        let mut out = Vec::new();
+        let Some((v, _)) = choice.options().get(i) else {
+            return out;
+        };
+        if choice.value(&self.cfg) != *v {
+            let was_gif = choice == Choice::RecordFormat && self.cfg.record_format == "gif";
+            choice.set(&mut self.cfg, v);
+            if was_gif && *v == "mp4" && self.cfg.record_audio == "off" {
+                self.cfg.record_audio = "system".into();
+            }
+            out.push(Action::Save);
+        }
+        if choice == Choice::ToastSize {
+            out.push(Action::PreviewToast);
+        }
+        out
     }
 
     /// Left click (on release).
@@ -417,6 +809,11 @@ impl Settings {
         if self.recording.is_some() && !matches!(hit, Some(Hit::Shortcut(_))) {
             self.stop_recording();
             out.push(Action::ResumeHotkeys);
+        }
+        self.clear_notice();
+        if self.typing && hit != Some(Hit::Search) {
+            self.typing = false;
+            self.dirty = true;
         }
         let Some(hit) = hit else {
             return out;
@@ -456,6 +853,9 @@ impl Settings {
                     Toggle::Precapture => &mut c.precapture_windows,
                     Toggle::Background => &mut c.run_in_background,
                     Toggle::AutoUpdate => &mut c.auto_update,
+                    Toggle::RestartOnCrash => &mut c.restart_on_crash,
+                    Toggle::HideFromCapture => &mut c.hide_from_capture,
+                    Toggle::FullCaptures => &mut c.full_captures,
                     Toggle::Frame => &mut c.frame,
                     Toggle::History => &mut c.history,
                     Toggle::RecordCursor => &mut c.record_cursor,
@@ -468,15 +868,24 @@ impl Settings {
                     out.push(Action::PreviewToast);
                 }
             }
-            Hit::Choice(choice, i) => {
-                let v = choice.options()[i].0;
-                if choice.value(&self.cfg) != v {
-                    choice.set(&mut self.cfg, v);
-                    out.push(Action::Save);
+            Hit::Choice(choice, i) => out.extend(self.choose(choice, i)),
+            Hit::Options(choice) => {
+                let under = self.hits.iter().find(|(_, h)| *h == hit);
+                let under = under.map(|(r, _)| *r).unwrap_or_default();
+                self.open_popup(Popup::Options { choice, under });
+            }
+            Hit::Capture(hit) => out.extend(self.click_capture(hit)),
+            Hit::ClearFull => self.open_popup(Popup::ClearFull),
+            Hit::Search => {
+                self.typing = true;
+                if self.cfg.settings_rail {
+                    out.push(self.toggle_sidebar());
                 }
-                if choice == Choice::ToastSize {
-                    out.push(Action::PreviewToast);
-                }
+            }
+            Hit::ClearSearch => {
+                self.query.clear();
+                self.typing = true;
+                self.page_scroll.pos = 0.0;
             }
             Hit::ToastPos(i) => {
                 let key = crate::hud::ToastPos::ALL[i].key();
@@ -492,8 +901,11 @@ impl Settings {
                 self.update_note = "Checking...".into();
                 out.push(Action::CheckForUpdates);
             }
+            Hit::Nav(i) => self.show(i),
+            Hit::Sidebar => out.push(self.toggle_sidebar()),
             Hit::DisableWinSnip => out.push(Action::DisableWindowsSnipping),
             Hit::Minimize => out.push(Action::Minimize),
+            Hit::Fullscreen => out.push(Action::ToggleFullscreen),
             Hit::Close => out.push(Action::Close),
         }
         out
@@ -510,6 +922,33 @@ impl Settings {
     /// release of that key to applications).
     pub fn key(&mut self, code: KeyCode, mods: Mods) -> Vec<Action> {
         let Some(slot) = self.recording else {
+            let ctrl = (mods.ctrl && !mods.alt) || mods.meta;
+            if code == KeyCode::F11 {
+                return vec![Action::ToggleFullscreen];
+            }
+            if self.captures.popup.is_some() {
+                return self.popup_key(code, ctrl);
+            }
+            match code {
+                KeyCode::KeyB if ctrl => return vec![self.toggle_sidebar()],
+                KeyCode::KeyF if ctrl => {
+                    self.typing = true;
+                    self.dirty = true;
+                    if self.cfg.settings_rail {
+                        return vec![self.toggle_sidebar()];
+                    }
+                }
+                KeyCode::Backspace if self.typing => {
+                    if ctrl {
+                        self.query.clear();
+                    } else {
+                        self.query.pop();
+                    }
+                    self.page_scroll.pos = 0.0;
+                    self.dirty = true;
+                }
+                _ => {}
+            }
             return Vec::new();
         };
         self.dirty = true;
@@ -567,7 +1006,7 @@ impl Settings {
             return;
         }
         self.view = (w as f32 / scale, h as f32 / scale);
-        self.scroll = self.scroll.min(self.max_scroll());
+        self.advance_slide();
         buf.fill(theme::PANEL_SOLID.to_u32());
         let mut c = Canvas::new(buf, w, h);
         let hover = self.hover();
@@ -578,87 +1017,171 @@ impl Settings {
             hover,
         };
 
-        let x = PAD;
-        let cw = self.view.0 - 2.0 * PAD;
-        let mut y = HEADER + 6.0 - self.scroll;
-        let top = y + self.scroll;
-        for (title, rows) in self.rows() {
-            p.text(title, x + 4.0, y + 12.0, 12.0, theme::TEXT_DIM);
-            y += 22.0;
-            let card_h: f32 = rows.iter().map(Row::height).sum();
-            let card = RectF::new(x, y, cw, card_h);
-            p.c.fill_rrect(p.r(card), CARD_RADIUS * scale, CARD);
+        let pages = self.pages();
+        let nav = self.nav.min(pages.len() - 1);
+        let (vw, vh) = self.view;
+        let side = self.side();
+        let view_h = (vh - HEADER - MARGIN).max(0.0);
 
-            let mut ry = y;
-            for (i, row) in rows.iter().enumerate() {
-                let rh = row.height();
-                if i > 0 {
-                    p.c.fill_rect(
-                        p.r(RectF::new(x + 16.0, ry, cw - 32.0, 1.0 / scale)),
-                        theme::SEPARATOR,
-                    );
-                }
-                self.draw_row(&mut p, row, RectF::new(x, ry, cw, rh), &mut hits);
-                ry += rh;
+        // The navigation sits on the bare window.
+        let nav_h = (view_h - SEARCH).max(0.0);
+        self.nav_scroll.set(pages.len() as f32 * 40.0 - 4.0, nav_h);
+        let nav_view = RectF::new(0.0, HEADER + SEARCH, side, nav_h);
+        let label = (1.0 - self.slide / 0.3).clamp(0.0, 1.0);
+        let searching = !self.query.trim().is_empty();
+        let captures = nav == CAPTURES && !searching;
+        let mut tip = None;
+        for (i, (name, icon, _)) in pages.iter().enumerate() {
+            let y = nav_view.y + i as f32 * 40.0 - self.nav_scroll.pos;
+            let r = RectF::new(12.0, y, side - 24.0, 36.0);
+            let hit = Hit::Nav(i);
+            let on = i == nav && !searching;
+            if on {
+                p.c.fill_rrect(p.r(r), RADIUS * scale, CONTROL_HOVER);
+            } else if p.hover == Some(hit) {
+                p.c.fill_rrect(p.r(r), RADIUS * scale, CONTROL);
             }
-            y += card_h + SECTION_GAP;
+            let col = if on { theme::TEXT } else { theme::TEXT_DIM };
+            let cy = r.center().y;
+            let at = p.pt(Pt::new(r.x + 18.0, cy));
+            icons::draw(p.c, *icon, at, 18.0 * scale, col);
+            if label > 0.0 {
+                p.text(name, r.x + 36.0, cy + 4.8, 13.5, col.alpha(label));
+            } else if self.slide >= 1.0 && p.hover == Some(hit) {
+                tip = Some((*name, cy));
+            }
+            push_clipped(&mut hits, r, hit, nav_view);
         }
-        self.content_h = y + self.scroll - top + 4.0;
+        p.fades(nav_view, &self.nav_scroll, theme::PANEL_SOLID);
+
+        // One panel holds the page.
+        let panel = RectF::new(side, HEADER, vw - side - MARGIN, view_h);
+        p.c.fill_rrect(p.r(panel), PANEL_RADIUS * scale, CARD);
+        let mut lines: Vec<Line> = Vec::new();
+        if searching {
+            for (page, rows) in self.found() {
+                lines.push(Line::Title(page));
+                lines.extend(rows.into_iter().map(Line::Row));
+            }
+        } else {
+            for (i, (_, _, groups)) in pages.into_iter().enumerate() {
+                for group in groups.into_iter().filter(|_| i == nav) {
+                    if !lines.is_empty() {
+                        lines.push(Line::Gap);
+                    }
+                    lines.extend(group.into_iter().map(Line::Row));
+                }
+            }
+        }
+        if captures {
+            self.draw_captures(&mut p, panel, &mut hits);
+        } else {
+            let rows_h: f32 = lines.iter().map(Line::height).sum();
+            self.page_scroll.set(rows_h + 16.0, view_h);
+            let mut row_hits = Vec::new();
+            let mut y = panel.y + 8.0 - self.page_scroll.pos;
+            for line in &lines {
+                let r = RectF::new(panel.x, y, panel.w, line.height());
+                y += r.h;
+                if r.bottom() <= panel.y || r.y >= panel.bottom() {
+                    continue;
+                }
+                match line {
+                    Line::Title(t) => {
+                        p.text(t, r.x + 16.0, r.bottom() - 4.0, 12.0, theme::TEXT_DIM);
+                    }
+                    Line::Row(row) => self.draw_row(&mut p, row, r, &mut row_hits),
+                    Line::Gap => {}
+                }
+            }
+            if lines.is_empty() {
+                p.centered("Nothing found", panel, 13.5, theme::TEXT_DIM);
+            }
+            for (r, hit) in row_hits {
+                push_clipped(&mut hits, r, hit, panel);
+            }
+            p.fades(panel, &self.page_scroll, CARD);
+        }
         self.hits = hits;
 
-        // Fixed header on top of the scrolled content.
-        let (vw, _) = self.view;
-        p.c.fill_rect(p.r(RectF::new(0.0, 0.0, vw, HEADER)), theme::PANEL_SOLID);
-        if self.scroll > 0.5 {
-            p.c.fill_rect(
-                p.r(RectF::new(0.0, HEADER - 1.0, vw, 1.0)),
-                theme::SEPARATOR,
+        // Cover what was scrolled out of the two columns: everything around
+        // the panel, and the strips above and below the navigation.
+        let mut around = PathBuilder::new();
+        let outer = p.r(RectF::new(side, 0.0, vw - side, vh));
+        push_rrect(&mut around, outer, 0.0);
+        push_rrect(&mut around, p.r(panel), PANEL_RADIUS * scale);
+        if let Some(path) = around.finish() {
+            p.c.fill_path_ex(
+                &path,
+                theme::PANEL_SOLID,
+                FillRule::EvenOdd,
+                Transform::identity(),
             );
         }
-        // Custom title bar: the whole strip drags the window; minimise and
-        // close sit on the right.
-        crate::brand::draw_mark(p.c, p.r(RectF::new(14.0, 10.0, 22.0, 22.0)), true);
-        p.text("Krab Settings", 44.0, 26.0, 13.0, theme::TEXT);
-        let close = RectF::new(vw - 8.0 - 32.0, 7.0, 32.0, 28.0);
-        let min = RectF::new(close.x - 2.0 - 32.0, 7.0, 32.0, 28.0);
-        for (r, hit) in [(min, Hit::Minimize), (close, Hit::Close)] {
-            if p.hover == Some(hit) {
-                let col = if hit == Hit::Close {
-                    theme::DANGER
-                } else {
-                    CONTROL_HOVER
-                };
-                p.c.fill_rrect(p.r(r), 7.0 * scale, col);
-            }
+        for (y, h) in [(0.0, HEADER + SEARCH), (vh - MARGIN, MARGIN)] {
+            p.c.fill_rect(p.r(RectF::new(0.0, y, side, h)), theme::PANEL_SOLID);
         }
-        let c = min.center();
-        p.c.line(
-            p.pt(Pt::new(c.x - 5.0, c.y)),
-            p.pt(Pt::new(c.x + 5.0, c.y)),
-            1.4 * scale,
-            theme::TEXT,
-        );
-        icons::draw(
-            p.c,
-            Icon::Close,
-            p.pt(close.center()),
-            14.0 * scale,
-            theme::TEXT,
-        );
-        self.title_hits = vec![(min, Hit::Minimize), (close, Hit::Close)];
+        p.scrollbar(nav_view, &self.nav_scroll);
+        let page_view = if captures {
+            RectF::new(panel.x, panel.y + 40.0, panel.w, (panel.h - 40.0).max(0.0))
+        } else {
+            panel
+        };
+        p.scrollbar(page_view, &self.page_scroll);
 
-        // Scroll indicator.
-        let max = self.max_scroll();
-        if max > 0.0 {
-            let track = self.view.1 - HEADER - 12.0;
-            let thumb = (track * track / (track + max)).max(30.0);
-            let ty = HEADER + 6.0 + (track - thumb) * (self.scroll / max);
-            p.c.fill_rrect(
-                p.r(RectF::new(vw - 7.0, ty, 4.0, thumb)),
-                2.0 * scale,
-                Color::rgba(255, 255, 255, 40),
-            );
+        self.draw_search(&mut p, side, label);
+
+        // Icons alone say their name when pointed at.
+        if let Some((name, cy)) = tip {
+            let w = text::ui().measure(name, 12.5 * scale) / scale + 20.0;
+            let r = RectF::new(side + 2.0, cy - 14.0, w, 28.0);
+            p.c.fill_rrect(p.r(r), r.h / 2.0 * scale, TIP);
+            p.centered(name, r, 12.5, theme::TEXT);
         }
+
+        // Custom title bar: the whole strip drags the window; its
+        // buttons sit on the right.
+        let controls = titlebar::controls(vw, HEADER);
+        let hit = |control| match control {
+            Control::Minimize => Hit::Minimize,
+            Control::Fullscreen => Hit::Fullscreen,
+            Control::Close => Hit::Close,
+        };
+        let over = controls.iter().find(|(_, c)| p.hover == Some(hit(*c)));
+        let over = over.map(|(_, c)| *c);
+        titlebar::draw_title(p.c, scale, vw, HEADER, "Krab");
+        titlebar::draw_controls(p.c, scale, &controls, over, self.fullscreen);
+        // On the left, over the sidebar it folds, in line with its icons.
+        let bar = RectF {
+            x: 16.0,
+            ..controls[0].0
+        };
+        if p.hover == Some(Hit::Sidebar) {
+            p.c.fill_rrect(p.r(bar), bar.h / 2.0 * scale, CONTROL_HOVER);
+        }
+        let at = p.pt(bar.center());
+        icons::draw(p.c, Icon::Sidebar, at, 16.0 * scale, theme::TEXT_DIM);
+        self.title_hits = vec![(bar, Hit::Sidebar)];
+        self.title_hits
+            .extend(controls.map(|(r, control)| (r, hit(control))));
+        self.draw_popup(&mut p);
+    }
+
+    /// The search field above the navigation; only its icon when that is
+    /// closed. `label` is how much of the words there shows.
+    fn draw_search(&mut self, p: &mut Painter, side: f32, label: f32) {
+        let r = RectF::new(12.0, HEADER, side - 24.0, 28.0);
+        let cy = r.center().y;
+        p.control(r, r.h / 2.0, Hit::Search);
+        self.hits.push((r, Hit::Search));
+        let at = p.pt(Pt::new(r.x + 18.0, cy));
+        icons::draw(p.c, Icon::Search, at, 17.0 * p.s, theme::TEXT_DIM);
+        if label <= 0.0 {
+            return;
+        }
+        let (query, typing) = (&self.query, self.typing);
+        let clear = p.search_text(r, 36.0, 13.5, query, typing, label, Hit::ClearSearch);
+        self.hits.extend(clear.map(|r| (r, Hit::ClearSearch)));
     }
 
     fn draw_row(&self, p: &mut Painter, row: &Row, r: RectF, hits: &mut Vec<(RectF, Hit)>) {
@@ -668,8 +1191,10 @@ impl Settings {
         match row {
             Row::Shortcut(slot) => {
                 let i = Slot::ALL.iter().position(|s| s == slot).unwrap_or(0);
-                p.text(slot.label(), lx, cy - 3.0, 13.5, theme::TEXT);
                 let recording = self.recording == Some(*slot);
+                let quiet = !recording && !self.status[i].is_problem();
+                let ly = if quiet { cy + 5.0 } else { cy - 3.0 };
+                p.text(slot.label(), lx, ly, 13.5, theme::TEXT);
                 let (msg, col) = if recording {
                     match self.reject {
                         Some(why) => (why.to_string(), theme::DANGER),
@@ -679,8 +1204,6 @@ impl Settings {
                     let st = &self.status[i];
                     let col = if st.is_problem() {
                         theme::DANGER
-                    } else if *st == Status::Active {
-                        OK
                     } else {
                         theme::TEXT_DIM
                     };
@@ -689,19 +1212,18 @@ impl Settings {
 
                 let spec = slot.get(&self.cfg);
                 let chip_w = 178.0;
-                let clear = RectF::new(right - 28.0, cy - 14.0, 28.0, 28.0);
-                let chip = RectF::new(clear.x - 6.0 - chip_w, cy - 16.0, chip_w, 32.0);
+                let chip = RectF::new(right - chip_w, cy - 16.0, chip_w, 32.0);
                 let fit = ellipsize(&msg, 11.5 * p.s, (chip.x - lx - 12.0) * p.s);
-                p.text(&fit, lx, cy + 15.0, 11.5, col);
+                if !quiet {
+                    p.text(&fit, lx, cy + 15.0, 11.5, col);
+                }
                 let hit = Hit::Shortcut(*slot);
                 // Tinted fills instead of outlines: orange while listening,
                 // red when the shortcut does not work.
                 if recording {
-                    p.c.fill_rrect(p.r(chip), 8.0 * p.s, theme::ACCENT.alpha(0.22));
-                } else if self.status[i].is_problem() {
-                    p.c.fill_rrect(p.r(chip), 8.0 * p.s, theme::DANGER.alpha(0.16));
-                } else {
-                    p.control(chip, 8.0, hit);
+                    p.c.fill_rrect(p.r(chip), chip.h / 2.0 * p.s, theme::ACCENT.alpha(0.22));
+                } else if spec.trim().is_empty() {
+                    p.control(chip, chip.h / 2.0, hit);
                 }
                 let (label, col) = if recording {
                     if self.pending.is_empty() {
@@ -720,21 +1242,47 @@ impl Settings {
                 } else {
                     (hotkey::display(spec), theme::TEXT)
                 };
-                p.centered(&label, chip, 13.0, col);
-                hits.push((chip, hit));
-                if !spec.trim().is_empty() && !recording {
-                    let hit = Hit::Clear(*slot);
-                    if p.hover == Some(hit) {
-                        p.c.fill_circle(p.pt(clear.center()), 14.0 * p.s, CONTROL_HOVER);
+                if recording || spec.trim().is_empty() {
+                    p.centered(&label, chip, 13.0, col);
+                    hits.push((chip, hit));
+                } else {
+                    let clear_hit = Hit::Clear(*slot);
+                    let over = p.hover == Some(hit) || p.hover == Some(clear_hit);
+                    let mut kx = right;
+                    let keys: Vec<&str> = label.split(" + ").collect();
+                    for (k, key) in keys.iter().enumerate().rev() {
+                        // The two outer ends of the row are round.
+                        let (first, last) = (k == 0, k + 1 == keys.len());
+                        let ends = 3.0 * (first as u8 + last as u8) as f32;
+                        let w = text::ui().measure(key, 12.5 * p.s) / p.s + 18.0 + ends;
+                        let w = w.max(28.0 + ends);
+                        let cap = RectF::new(kx - w, cy - 14.0, w, 28.0);
+                        let fill = if !quiet {
+                            theme::DANGER.alpha(0.22)
+                        } else if over {
+                            CONTROL_HOVER
+                        } else {
+                            CONTROL
+                        };
+                        p.keycap(cap, first, last, fill);
+                        p.centered(key, cap, 12.5, col);
+                        kx -= w + 4.0;
                     }
-                    icons::draw(
-                        p.c,
-                        Icon::Close,
-                        p.pt(clear.center()),
-                        15.0 * p.s,
-                        theme::TEXT_DIM,
-                    );
-                    hits.push((clear, hit));
+                    let clear = RectF::new(kx - 32.0, cy - 14.0, 28.0, 28.0);
+                    if over {
+                        if p.hover == Some(clear_hit) {
+                            p.c.fill_rrect(p.r(clear), clear.h / 2.0 * p.s, CONTROL_HOVER);
+                        }
+                        icons::draw(
+                            p.c,
+                            Icon::Close,
+                            p.pt(clear.center()),
+                            15.0 * p.s,
+                            theme::TEXT_DIM,
+                        );
+                    }
+                    hits.push((RectF::new(kx, cy - 16.0, right - kx, 32.0), hit));
+                    hits.push((clear, clear_hit));
                 }
             }
             Row::WindowsSnipping => {
@@ -755,6 +1303,20 @@ impl Settings {
                 let b = p.button("Turn that off", right, cy, Hit::DisableWinSnip);
                 hits.push(b);
             }
+            Row::Choice(choice, label) if choice.is_long() => {
+                p.text(label, lx, cy + 5.0, 13.5, theme::TEXT);
+                let value = choice.value(&self.cfg);
+                let now = choice.options().iter().find(|o| o.0 == value);
+                let now = now.map_or("", |o| o.1);
+                let w = text::ui().measure(now, 12.5 * p.s) / p.s + 46.0;
+                let b = RectF::new(right - w, cy - 16.0, w, 32.0);
+                let hit = Hit::Options(*choice);
+                p.control(b, b.h / 2.0, hit);
+                p.text(now, b.x + 14.0, cy + 4.5, 12.5, theme::TEXT);
+                let at = p.pt(Pt::new(b.right() - 17.0, cy));
+                icons::draw(p.c, Icon::Chevron, at, 14.0 * p.s, theme::TEXT_DIM);
+                hits.push((b, hit));
+            }
             Row::Choice(choice, label) => {
                 p.text(label, lx, cy + 5.0, 13.5, theme::TEXT);
                 let face = text::ui();
@@ -766,7 +1328,7 @@ impl Settings {
                     .collect();
                 let total: f32 = widths.iter().sum::<f32>() + 6.0;
                 let seg = RectF::new(right - total, cy - 16.0, total, 32.0);
-                p.c.fill_rrect(p.r(seg), 9.0 * p.s, CONTROL);
+                p.c.fill_rrect(p.r(seg), seg.h / 2.0 * p.s, CONTROL);
                 let current = choice.value(&self.cfg);
                 let mut sx = seg.x + 3.0;
                 for ((value, l), w) in opts.iter().zip(&widths) {
@@ -775,9 +1337,9 @@ impl Settings {
                     let hit = Hit::Choice(*choice, idx);
                     let on = current == *value;
                     if on {
-                        p.c.fill_rrect(p.r(cell), 7.0 * p.s, theme::ACCENT);
+                        p.c.fill_rrect(p.r(cell), cell.h / 2.0 * p.s, SELECTED);
                     } else if p.hover == Some(hit) {
-                        p.c.fill_rrect(p.r(cell), 7.0 * p.s, CONTROL);
+                        p.c.fill_rrect(p.r(cell), cell.h / 2.0 * p.s, CONTROL);
                     }
                     p.centered(l, cell, em, if on { Color::WHITE } else { theme::TEXT });
                     hits.push((cell, hit));
@@ -785,7 +1347,25 @@ impl Settings {
                 }
             }
             Row::Toggle(t) => {
-                p.text(t.label(), lx, cy + 5.0, 13.5, theme::TEXT);
+                if *t == Toggle::FullCaptures {
+                    p.text(t.label(), lx, cy - 3.0, 13.5, theme::TEXT);
+                    let x = lx + text::ui().measure(t.label(), 13.5 * p.s) / p.s + 8.0;
+                    let tag = RectF::new(x, cy - 17.0, 38.0, 19.0);
+                    p.c.fill_rrect(p.r(tag), tag.h / 2.0 * p.s, CONTROL_HOVER);
+                    p.centered("Beta", tag, 11.0, theme::TEXT);
+                    // It keeps private things too, so it says what it does.
+                    let what = "Keeps all screens and windows, to edit snips again later";
+                    let fit = ellipsize(what, 11.5 * p.s, (right - 56.0 - lx) * p.s);
+                    p.text(&fit, lx, cy + 15.0, 11.5, theme::TEXT_DIM);
+                } else if *t == Toggle::HideFromCapture {
+                    p.text(t.label(), lx, cy - 3.0, 13.5, theme::TEXT);
+                    let what =
+                        "Keeps overlays, notifications, pins, drawings and settings out of recordings";
+                    let fit = ellipsize(what, 11.5 * p.s, (right - 56.0 - lx) * p.s);
+                    p.text(&fit, lx, cy + 15.0, 11.5, theme::TEXT_DIM);
+                } else {
+                    p.text(t.label(), lx, cy + 5.0, 13.5, theme::TEXT);
+                }
                 let on = self.toggle_value(*t);
                 let track = RectF::new(right - 40.0, cy - 12.0, 40.0, 24.0);
                 let col = if on {
@@ -793,17 +1373,22 @@ impl Settings {
                 } else {
                     Color::rgba(255, 255, 255, 46)
                 };
-                p.c.fill_rrect(p.r(track), 12.0 * p.s, col);
+                p.c.fill_rrect(p.r(track), track.h / 2.0 * p.s, col);
                 let kx = if on {
                     track.right() - 12.0
                 } else {
                     track.x + 12.0
                 };
-                p.c.fill_circle(p.pt(Pt::new(kx, cy)), 9.0 * p.s, Color::WHITE);
+                let knob = RectF::new(kx - 9.0, cy - 9.0, 18.0, 18.0);
+                p.c.fill_rrect(p.r(knob), knob.h / 2.0 * p.s, Color::WHITE);
                 // The whole row is clickable.
                 hits.push((r, Hit::Toggle(*t)));
                 if p.hover == Some(Hit::Toggle(*t)) {
-                    p.c.fill_rect(p.r(r.inflate(-1.0)), Color::rgba(255, 255, 255, 5));
+                    p.c.fill_rrect(
+                        p.r(r.inflate(-4.0)),
+                        12.0 * p.s,
+                        Color::rgba(255, 255, 255, 8),
+                    );
                 }
             }
             Row::Folder => {
@@ -817,19 +1402,11 @@ impl Settings {
             }
             Row::ToastPosition => {
                 p.text("Position", lx, r.y + 30.0, 13.5, theme::TEXT);
-                p.text("Click where they", lx, r.y + 50.0, 11.5, theme::TEXT_DIM);
-                p.text("should show up", lx, r.y + 66.0, 11.5, theme::TEXT_DIM);
                 // A little monitor: the screen and its stand.
                 let screen = RectF::new(right - 176.0, r.y + 14.0, 176.0, 92.0);
                 let stand = RectF::new(screen.center().x - 18.0, screen.bottom() + 3.0, 36.0, 4.0);
                 p.c.fill_rrect(p.r(stand), 2.0 * p.s, CONTROL_HOVER);
-                p.c.fill_rrect(p.r(screen), 9.0 * p.s, CONTROL);
-                p.c.stroke_rrect(
-                    p.r(screen),
-                    9.0 * p.s,
-                    1.0 * p.s,
-                    Color::rgba(255, 255, 255, 40),
-                );
+                p.c.fill_rrect(p.r(screen), RADIUS * p.s, CONTROL);
                 let current = crate::hud::ToastPos::parse(&self.cfg.toast_position);
                 let (cw, ch) = (screen.w / 3.0, screen.h / 2.0);
                 for (i, pos) in crate::hud::ToastPos::ALL.into_iter().enumerate() {
@@ -857,8 +1434,16 @@ impl Settings {
                     } else {
                         Color::rgba(255, 255, 255, 34)
                     };
-                    p.c.fill_rrect(p.r(spot), 4.0 * p.s, fill);
+                    p.c.fill_rrect(p.r(spot), spot.h / 2.0 * p.s, fill);
                     hits.push((cell, hit));
+                }
+            }
+            Row::FullSpace => {
+                let used = captures::bytes(self.captures.full_bytes);
+                p.text(&format!("{used} used"), lx, cy + 5.0, 13.5, theme::TEXT);
+                if self.captures.full_bytes > 0 {
+                    let b = p.button("Delete all...", right, cy, Hit::ClearFull);
+                    hits.push(b);
                 }
             }
             Row::About => {
@@ -881,6 +1466,16 @@ impl Settings {
                 hits.push(b2);
             }
         }
+    }
+}
+
+/// Remember a clickable spot, as far as `view` shows it.
+fn push_clipped(hits: &mut Vec<(RectF, Hit)>, r: RectF, hit: Hit, view: RectF) {
+    let (x, y) = (r.x.max(view.x), r.y.max(view.y));
+    let w = r.right().min(view.right()) - x;
+    let h = r.bottom().min(view.bottom()) - y;
+    if w > 0.0 && h > 0.0 {
+        hits.push((RectF::new(x, y, w, h), hit));
     }
 }
 
@@ -918,11 +1513,66 @@ impl Painter<'_, '_> {
         self.c.fill_rrect(self.r(r), radius * self.s, col);
     }
 
+    /// One key of a shortcut; the sides at the ends of the row are round.
+    fn keycap(&mut self, r: RectF, first: bool, last: bool, col: Color) {
+        let r = self.r(r);
+        let radius = |end: bool| if end { r.h / 2.0 } else { RADIUS_SM * self.s };
+        let (a, b) = (radius(first), radius(last));
+        // How far the curve's handles stay from the corner, for a circle.
+        let (ka, kb) = (a * 0.4477, b * 0.4477);
+        let (x0, y0, x1, y1) = (r.x, r.y, r.right(), r.bottom());
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0 + a, y0);
+        pb.line_to(x1 - b, y0);
+        pb.cubic_to(x1 - kb, y0, x1, y0 + kb, x1, y0 + b);
+        pb.line_to(x1, y1 - b);
+        pb.cubic_to(x1, y1 - kb, x1 - kb, y1, x1 - b, y1);
+        pb.line_to(x0 + a, y1);
+        pb.cubic_to(x0 + ka, y1, x0, y1 - ka, x0, y1 - a);
+        pb.line_to(x0, y0 + a);
+        pb.cubic_to(x0, y0 + ka, x0 + ka, y0, x0 + a, y0);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            self.c.fill_path(&path, col);
+        }
+    }
+
+    /// Let cut-off content fade into `bg` at the top and bottom of `view`.
+    fn fades(&mut self, view: RectF, scroll: &Scroll, bg: Color) {
+        let clear = bg.alpha(0.0);
+        let h = FADE.min(view.h / 2.0);
+        let top = RectF::new(view.x, view.y, view.w, h);
+        let bottom = RectF::new(view.x, view.bottom() - h, view.w, h);
+        for (r, more, from, to) in [
+            (top, scroll.pos > 0.5, bg, clear),
+            (bottom, scroll.pos < scroll.max() - 0.5, clear, bg),
+        ] {
+            let r = self.r(r);
+            if let (true, Some(path)) = (more, rrect_path(r, 0.0)) {
+                let (a, b) = (Pt::new(r.x, r.y), Pt::new(r.x, r.bottom()));
+                self.c.fill_path_gradient(&path, a, from, b, to);
+            }
+        }
+    }
+
+    /// A thin bar on the right of `view`, only when there is more to see.
+    fn scrollbar(&mut self, view: RectF, scroll: &Scroll) {
+        let max = scroll.max();
+        let track = view.h - 16.0;
+        if max <= 0.0 || track <= 0.0 {
+            return;
+        }
+        let thumb = (track * scroll.view / scroll.content).max(24.0).min(track);
+        let y = view.y + 8.0 + (track - thumb) * (scroll.pos / max);
+        let r = RectF::new(view.right() - 7.0, y, 4.0, thumb);
+        self.c.fill_rrect(self.r(r), 2.0 * self.s, SELECTED);
+    }
+
     /// A button whose right edge is at `right`, vertically centred on `cy`.
     fn button(&mut self, label: &str, right: f32, cy: f32, hit: Hit) -> (RectF, Hit) {
         let w = text::ui().measure(label, 12.5 * self.s) / self.s + 28.0;
         let r = RectF::new(right - w, cy - 16.0, w, 32.0);
-        self.control(r, 8.0, hit);
+        self.control(r, r.h / 2.0, hit);
         self.centered(label, r, 12.5, theme::TEXT);
         (r, hit)
     }
@@ -931,6 +1581,7 @@ impl Painter<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkey::Status;
 
     fn settings() -> Settings {
         let cfg = Config {
@@ -947,6 +1598,8 @@ mod tests {
                 Status::Off,
                 Status::Off,
                 Status::Off,
+                Status::Off,
+                Status::Off,
             ],
             false,
             false,
@@ -959,14 +1612,17 @@ mod tests {
         s.render(&mut buf, w, h, 1.0);
     }
 
+    /// Open the page that holds `hit` and say where it is.
+    fn find(s: &mut Settings, hit: Hit) -> Option<RectF> {
+        (0..s.pages().len()).find_map(|page| {
+            s.show(page);
+            frame(s);
+            s.hits.iter().find(|(_, h)| *h == hit).map(|(r, _)| *r)
+        })
+    }
+
     fn click_on(s: &mut Settings, hit: Hit) -> Vec<Action> {
-        frame(s);
-        let r = s
-            .hits
-            .iter()
-            .find(|(_, h)| *h == hit)
-            .map(|(r, _)| *r)
-            .unwrap_or_else(|| panic!("{hit:?} not on screen"));
+        let r = find(s, hit).unwrap_or_else(|| panic!("{hit:?} not on any page"));
         s.pointer_moved(r.center().x, r.center().y);
         s.click()
     }
@@ -1049,11 +1705,7 @@ mod tests {
     #[test]
     fn capturing_covered_windows_in_advance_can_be_switched_off() {
         let mut s = settings();
-        frame(&mut s);
-        let shown = s
-            .hits
-            .iter()
-            .any(|(_, h)| *h == Hit::Toggle(Toggle::Precapture));
+        let shown = find(&mut s, Hit::Toggle(Toggle::Precapture)).is_some();
         assert_eq!(shown, crate::platform::RENDERS_WINDOWS);
         if shown {
             assert!(s.cfg.precapture_windows);
@@ -1066,17 +1718,322 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_page_can_be_scrolled_into_view() {
+    fn hiding_krab_from_screen_capture_toggles_the_config() {
         let mut s = settings();
-        frame(&mut s);
-        assert!(s.max_scroll() > 0.0, "content is taller than the window");
-        s.scroll(-100.0);
-        frame(&mut s);
-        // The last row's buttons are reachable after scrolling down.
+        let shown = find(&mut s, Hit::Toggle(Toggle::HideFromCapture)).is_some();
+        assert_eq!(shown, crate::platform::HIDES_FROM_CAPTURE);
+        if shown {
+            assert!(!s.cfg.hide_from_capture);
+            assert_eq!(
+                click_on(&mut s, Hit::Toggle(Toggle::HideFromCapture)),
+                vec![Action::Save]
+            );
+            assert!(s.cfg.hide_from_capture);
+        }
+    }
+
+    #[test]
+    fn every_page_fits_the_window() {
+        let mut s = settings();
+        s.windows_snipping = true;
+        for page in 0..s.pages().len() {
+            s.show(page);
+            frame(&mut s);
+            for (r, h) in &s.hits {
+                assert!(
+                    r.x >= 0.0 && r.right() <= SIZE.0 - 12.0 && r.bottom() <= SIZE.1 - 12.0,
+                    "{h:?} on page {page} leaves the panel: {r:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn labels_do_not_run_into_the_choices() {
+        let s = settings();
+        for (page, _, groups) in s.pages() {
+            for row in groups.iter().flatten() {
+                if let Row::Choice(c, label) = row {
+                    if c.is_long() {
+                        continue;
+                    }
+                    let w = |t: &str, em| text::ui().measure(t, em);
+                    let opts: f32 = c.options().iter().map(|(_, l)| w(l, 12.5) + 24.0).sum();
+                    let room = SIZE.0 - SIDE - 12.0 - 32.0;
+                    assert!(
+                        w(label, 13.5) + 12.0 + opts + 6.0 <= room,
+                        "{page}: {label}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A window too low for its content.
+    fn small_frame(s: &mut Settings) {
+        let (w, h) = (MIN_SIZE.0 as u32, MIN_SIZE.1 as u32);
+        s.render(&mut vec![0u32; (w * h) as usize], w, h, 1.0);
+    }
+
+    #[test]
+    fn a_small_window_scrolls_the_page_and_the_navigation() {
+        let mut s = settings();
+        s.show(3);
+        small_frame(&mut s);
+        let history = Hit::Toggle(Toggle::History);
+        let app = Hit::Nav(6);
+        let seen = |s: &Settings, hit| s.hits.iter().any(|(r, h)| *h == hit && r.h >= 30.0);
+        assert!(!seen(&s, history) && !seen(&s, app));
+        // Nothing can be clicked outside the panel.
         assert!(s
             .hits
             .iter()
-            .any(|(r, h)| *h == Hit::CheckUpdates && r.bottom() <= SIZE.1));
+            .all(|(r, _)| r.y >= HEADER && r.bottom() <= MIN_SIZE.1 - MARGIN));
+
+        s.pointer_moved(400.0, 120.0);
+        s.scroll(-100.0);
+        small_frame(&mut s);
+        assert!(seen(&s, history) && !seen(&s, app));
+        assert!(s
+            .hits
+            .iter()
+            .all(|(r, _)| r.y >= HEADER && r.bottom() <= MIN_SIZE.1 - MARGIN));
+
+        s.pointer_moved(80.0, 160.0);
+        s.scroll(-100.0);
+        small_frame(&mut s);
+        assert!(seen(&s, app));
+
+        // Big again: nothing stays scrolled away.
+        frame(&mut s);
+        assert_eq!((s.page_scroll.pos, s.nav_scroll.pos), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_navigation_shrinks_to_icons_and_back() {
+        let mut s = settings();
+        frame(&mut s);
+        let bar = s
+            .title_hits
+            .iter()
+            .find(|(_, h)| *h == Hit::Sidebar)
+            .unwrap()
+            .0;
+        s.pointer_moved(bar.center().x, bar.center().y);
+        assert_eq!(s.click(), vec![Action::Save]);
+        assert!(s.cfg.settings_rail);
+        assert_eq!(s.side(), RAIL);
+        frame(&mut s);
+        assert!(s.hits.iter().any(|(_, h)| *h == Hit::Nav(6)));
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        assert_eq!(s.key(KeyCode::KeyB, ctrl), vec![Action::Save]);
+        assert_eq!(s.side(), SIDE);
+    }
+
+    #[test]
+    fn the_navigation_slides_when_animated() {
+        let mut s = settings();
+        s.animate = true;
+        s.toggle_sidebar();
+        assert!(s.animating());
+        assert_eq!(s.side(), SIDE);
+        s.slide_at = Instant::now().checked_sub(SLIDE);
+        frame(&mut s);
+        assert!(!s.animating());
+        assert_eq!(s.side(), RAIL);
+    }
+
+    #[test]
+    fn the_window_edges_resize_and_the_title_bar_moves() {
+        let mut s = settings();
+        frame(&mut s);
+        let mut press = |x, y| {
+            s.pointer_moved(x, y);
+            s.press()
+        };
+        use ResizeDirection::*;
+        assert_eq!(
+            press(300.0, SIZE.1 - 1.0),
+            Some(Action::ResizeWindow(South))
+        );
+        assert_eq!(press(SIZE.0 - 1.0, 300.0), Some(Action::ResizeWindow(East)));
+        assert_eq!(press(1.0, 8.0), Some(Action::ResizeWindow(NorthWest)));
+        assert_eq!(press(300.0, 20.0), Some(Action::DragWindow));
+        assert_eq!(press(400.0, 300.0), None);
+    }
+
+    #[test]
+    fn a_button_and_f11_switch_full_screen() {
+        let mut s = settings();
+        frame(&mut s);
+        let button = |s: &Settings| {
+            let mut hits = s.title_hits.iter();
+            hits.find(|(_, h)| *h == Hit::Fullscreen).unwrap().0
+        };
+        let c = button(&s).center();
+        s.pointer_moved(c.x, c.y);
+        assert_eq!(s.click(), vec![Action::ToggleFullscreen]);
+        let f11 = s.key(KeyCode::F11, Mods::default());
+        assert_eq!(f11, vec![Action::ToggleFullscreen]);
+        // Then there is nothing to move or resize.
+        s.fullscreen = true;
+        s.pointer_moved(1.0, 8.0);
+        assert_eq!(s.press(), None);
+        s.pointer_moved(300.0, 20.0);
+        assert_eq!(s.press(), None);
+    }
+
+    fn typed(s: &mut Settings, text: &str) -> Vec<Hit> {
+        for c in text.chars() {
+            s.text_input(&c.to_string());
+        }
+        frame(s);
+        s.hits.iter().map(|(_, h)| *h).collect()
+    }
+
+    #[test]
+    fn typing_finds_settings_on_every_page() {
+        let mut s = settings();
+        // By its label, its options, and the name of its page.
+        let hits = typed(&mut s, "clicks");
+        assert!(hits.contains(&Hit::Toggle(Toggle::RecordClicks)));
+        assert!(!hits.contains(&Hit::Toggle(Toggle::RecordCursor)));
+        assert!(s.step_back(), "Escape ends the search first");
+        assert!(typed(&mut s, "JPG").contains(&Hit::Choice(Choice::Format, 1)));
+        s.step_back();
+        let hits = typed(&mut s, "recording pointer");
+        assert!(hits.contains(&Hit::Toggle(Toggle::RecordCursor)));
+        assert_eq!(typed(&mut s, "xyz").len(), 9, "only search and navigation");
+        for _ in 0..3 {
+            s.key(KeyCode::Backspace, Mods::default());
+        }
+        assert_eq!(s.query, "recording pointer");
+        // What was found works right there.
+        frame(&mut s);
+        let hit = Hit::Toggle(Toggle::RecordCursor);
+        let r = s.hits.iter().find(|(_, h)| *h == hit).unwrap().0;
+        s.pointer_moved(r.center().x, r.center().y);
+        assert_eq!(s.click(), vec![Action::Save]);
+        assert!(!s.cfg.record_cursor);
+        // Opening a page ends the search.
+        click_on(&mut s, Hit::Nav(SHORTCUTS));
+        assert!(s.query.is_empty());
+        assert!(!s.step_back());
+    }
+
+    #[test]
+    fn a_long_choice_opens_a_list() {
+        let mut s = settings();
+        s.cfg.translate_language = "de".into();
+        let choice = Choice::TranslateLanguage;
+        assert!(click_on(&mut s, Hit::Options(choice)).is_empty());
+        s.scroll(-100.0);
+        assert!(s.click_capture(CapHit::Entry(32)).contains(&Action::Save));
+        assert_eq!(s.cfg.translate_language, choice.options()[32].0);
+        assert!(s.captures.popup.is_none());
+    }
+
+    #[test]
+    fn a_long_list_is_searched_by_typing() {
+        let choice = Choice::TranslateLanguage;
+        let open = || {
+            let mut s = settings();
+            s.cfg.translate_language = "de".into();
+            click_on(&mut s, Hit::Options(choice));
+            s
+        };
+        let plain = Mods::default();
+        let mut s = open();
+        assert!(s.is_typing());
+        typed(&mut s, "jap");
+        assert!(s.query.is_empty(), "the search of the window stays out");
+        assert!(s.key(KeyCode::Enter, plain).contains(&Action::Save));
+        assert_eq!(s.cfg.translate_language, "ja");
+        assert!(!s.is_typing());
+
+        // Names that begin with it come first: not "German".
+        let mut s = open();
+        typed(&mut s, "an");
+        typed(&mut s, "x");
+        s.key(
+            KeyCode::Backspace,
+            Mods {
+                ctrl: true,
+                ..plain
+            },
+        );
+        typed(&mut s, "s");
+        s.key(KeyCode::Enter, plain);
+        assert_eq!(s.cfg.translate_language, "es");
+
+        // Nothing found: nothing to pick, and it stays open.
+        let mut s = open();
+        typed(&mut s, "japx");
+        s.key(KeyCode::ArrowDown, plain);
+        assert!(s.key(KeyCode::Enter, plain).is_empty());
+        s.key(KeyCode::Backspace, plain);
+        assert!(s.key(KeyCode::Enter, plain).contains(&Action::Save));
+
+        // The arrow keys move on, and a click takes what is under it.
+        let mut s = open();
+        typed(&mut s, "chinese");
+        s.key(KeyCode::ArrowDown, plain);
+        s.key(KeyCode::ArrowDown, plain);
+        s.key(KeyCode::Enter, plain);
+        assert_eq!(s.cfg.translate_language, "zh-TW");
+        assert!(open().step_back());
+    }
+
+    #[test]
+    fn the_navigation_opens_a_page() {
+        let mut s = settings();
+        click_on(&mut s, Hit::Nav(4));
+        assert_eq!(s.nav, 4);
+        frame(&mut s);
+        assert!(s
+            .hits
+            .iter()
+            .any(|(_, h)| *h == Hit::Choice(Choice::Audio, 0)));
+        assert!(!s.hits.iter().any(|(_, h)| *h == Hit::Shortcut(Slot::Snip)));
+    }
+
+    #[test]
+    fn switching_recording_format_from_gif_to_mp4_enables_sound() {
+        let mut s = settings();
+        // Switch from default MP4 to GIF: sound and encoder rows disappear.
+        assert_eq!(
+            click_on(&mut s, Hit::Choice(Choice::RecordFormat, 1)),
+            vec![Action::Save]
+        );
+        assert_eq!(s.cfg.record_format, "gif");
+        frame(&mut s);
+        assert!(!s
+            .hits
+            .iter()
+            .any(|(_, h)| matches!(h, Hit::Choice(Choice::Audio | Choice::Encoder, _))));
+
+        // Switch from GIF back to MP4 while sound was off: sound turns on to system.
+        s.cfg.record_audio = "off".into();
+        assert_eq!(
+            click_on(&mut s, Hit::Choice(Choice::RecordFormat, 0)),
+            vec![Action::Save]
+        );
+        assert_eq!(s.cfg.record_format, "mp4");
+        assert_eq!(s.cfg.record_audio, "system");
+        frame(&mut s);
+        assert!(s
+            .hits
+            .iter()
+            .any(|(_, h)| *h == Hit::Choice(Choice::Audio, 1)));
+
+        // Custom sound choice (e.g. mic) is kept when toggling GIF -> MP4.
+        s.cfg.record_audio = "mic".into();
+        click_on(&mut s, Hit::Choice(Choice::RecordFormat, 1));
+        click_on(&mut s, Hit::Choice(Choice::RecordFormat, 0));
+        assert_eq!(s.cfg.record_audio, "mic");
     }
 
     #[test]
@@ -1088,7 +2045,6 @@ mod tests {
             vec![Action::DisableWindowsSnipping]
         );
         s.cfg.hotkey = "Alt+Shift+A".into();
-        frame(&mut s);
-        assert!(!s.hits.iter().any(|(_, h)| *h == Hit::DisableWinSnip));
+        assert!(find(&mut s, Hit::DisableWinSnip).is_none());
     }
 }

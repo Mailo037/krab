@@ -15,6 +15,8 @@ pub enum Command {
     OpenConfig,
     /// Open the settings window (starting the background instance if needed).
     Settings,
+    /// Start or stop drawing on the live screen.
+    Draw,
     Autostart(bool),
     /// Check for a new version and install it.
     Update,
@@ -61,6 +63,8 @@ Krab - a lightweight snipping tool that opens in milliseconds
 
 USAGE:
     krab [MODE] [OPTIONS]      take a snip
+    krab --draw                draw on the live screen; again: keep the drawing, use
+                               the screen (Windows)
     krab --daemon              run in the background (tray icon + global hotkey)
 
 MODES:
@@ -124,6 +128,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
             "--quit" | "quit" => command = Some(Command::Quit),
             "--config" | "config" => command = Some(Command::OpenConfig),
             "--settings" | "settings" => command = Some(Command::Settings),
+            "--draw" | "draw" => command = Some(Command::Draw),
             "--update" | "update" => command = Some(Command::Update),
             "--background" => out.background = true,
             "--updated" => out.updated = true,
@@ -256,6 +261,7 @@ mod tests {
         assert_eq!(p("-V").unwrap().command, Command::Version);
         assert_eq!(p("--update").unwrap().command, Command::Update);
         assert_eq!(p("--settings").unwrap().command, Command::Settings);
+        assert_eq!(p("--draw").unwrap().command, Command::Draw);
         let a = p("--daemon --updated").unwrap();
         assert!(a.updated && a.command == Command::Daemon);
     }

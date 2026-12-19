@@ -86,6 +86,22 @@ impl Image {
         }
         std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
+
+    /// Put this picture in place of the file at `path`. The old one is only
+    /// gone once the new one is completely written.
+    pub fn replace(&self, path: &Path, jpeg_quality: u8) -> Result<(), String> {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+        let bytes = self.encode(ext, jpeg_quality)?;
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        std::fs::write(&tmp, bytes)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("{}: {e}", path.display())
+            })
+    }
 }
 
 /// Put `img` on a gradient from `a` to `b`, with padding, rounded corners
@@ -327,9 +343,50 @@ pub fn open_path(path: &Path) {
     let _ = open::that_detached(path);
 }
 
+/// Open a web address with the user's default browser.
+pub fn open_url(url: &str) {
+    let _ = open::that_detached(url);
+}
+
+/// Percent-encode text for a URL query parameter without pulling in a URL
+/// parser just for the browser actions.
+pub fn url_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(char::from(b"0123456789ABCDEF"[(byte >> 4) as usize]));
+            out.push(char::from(b"0123456789ABCDEF"[(byte & 0x0f) as usize]));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_picture_keeps_its_name_and_format() {
+        let dir = std::env::temp_dir().join(format!("krab-replace-{}", std::process::id()));
+        let img = |w: u32, v: u8| Image {
+            w,
+            h: 4,
+            rgba: vec![v; (w * 4 * 4) as usize],
+        };
+        for name in ["Krab_1.png", "Krab_1.jpg"] {
+            let path = dir.join(name);
+            img(8, 255).save(&path, 90).unwrap();
+            img(6, 255).replace(&path, 90).unwrap();
+            assert_eq!(image::image_dimensions(&path).unwrap(), (6, 4), "{name}");
+        }
+        // Nothing is left over, also when it does not work.
+        assert!(img(6, 255).replace(&dir.join("no/Krab.png"), 90).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn sample() -> Image {
         let mut rgba = Vec::new();
@@ -346,6 +403,12 @@ mod tests {
         let back = image::load_from_memory(&bytes).unwrap().to_rgba8();
         assert_eq!((back.width(), back.height()), (8, 6));
         assert_eq!(back.into_raw(), img.rgba);
+    }
+
+    #[test]
+    fn url_encoding_keeps_text_safe() {
+        assert_eq!(url_encode("Hallo Welt!"), "Hallo%20Welt%21");
+        assert_eq!(url_encode("\u{e4}&\n"), "%C3%A4%26%0A");
     }
 
     #[test]

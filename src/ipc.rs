@@ -47,6 +47,8 @@ pub enum Message {
     Quit,
     /// Open the settings window.
     Settings,
+    /// Start or stop drawing on the live screen.
+    Draw,
     /// The program at this path was just updated: restart into it, but only
     /// if that is the program this instance runs from.
     Updated(String),
@@ -58,6 +60,7 @@ impl Message {
             Message::Ping => "ping".into(),
             Message::Quit => "quit".into(),
             Message::Settings => "settings".into(),
+            Message::Draw => "draw".into(),
             Message::Updated(path) => format!("updated {path}"),
             Message::Snip(r) => format!(
                 "snip mode={} kind={} delay={} quick={} text={} scroll={} active={}",
@@ -86,6 +89,7 @@ impl Message {
             "ping" => Some(Message::Ping),
             "quit" => Some(Message::Quit),
             "settings" => Some(Message::Settings),
+            "draw" => Some(Message::Draw),
             "updated" => {
                 let path = line.trim_start().strip_prefix("updated")?.trim();
                 (!path.is_empty()).then(|| Message::Updated(path.to_string()))
@@ -196,6 +200,7 @@ mod tests {
             Message::Ping,
             Message::Quit,
             Message::Settings,
+            Message::Draw,
             Message::Updated("C:\\Users\\a b\\AppData\\Local\\Programs\\Krab\\krab.exe".into()),
             Message::Snip(Request::default()),
             Message::Snip(Request {

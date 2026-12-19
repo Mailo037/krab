@@ -6,12 +6,15 @@
 //! interaction model unit-testable and lets the README images be produced by
 //! the real renderer.
 
+mod apps;
+mod edit;
 mod layout;
 mod menu;
 mod render;
+mod window;
 
 use crate::annotate::{text_size, Annotation, Grip, Shape, Source, Tool};
-use crate::capture::{Shot, WinInfo, WindowCache};
+use crate::capture::{IconLoader, Shot, WinInfo, WindowCache, WindowImage};
 use crate::config::Config;
 use crate::geom::{Pt, RectF, RectI};
 use crate::gfx::{theme, Canvas, Color};
@@ -83,6 +86,10 @@ pub enum Btn {
     Copy,
     Color(u8),
     Width(u8),
+    /// Toggle recording format between MP4 and GIF.
+    RecordFormat,
+    /// Choose which sound to record (MP4 only).
+    RecordAudio,
     Record,
     /// Live markup: stop drawing and let the pointer reach the screen again.
     Done,
@@ -135,9 +142,15 @@ pub enum CursorKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish {
     Copy,
+    /// Over the file that was opened for editing.
+    Save,
+    /// A new file in the screenshots folder, whatever the settings say.
+    SaveCopy,
     SaveAs,
     OpenExternal,
     ExtractText,
+    /// Copy the selected image and open Google Lens.
+    GoogleLens,
     Pin,
     /// Upload to a free image host and copy the link.
     Upload,
@@ -145,7 +158,11 @@ pub enum Finish {
 
 pub enum Outcome {
     Cancel,
+    /// Back from full screen to a window.
+    LeaveFullscreen,
     Finish(Finish, Image),
+    /// Translate the selected image while keeping the overlay interactive.
+    Translate(Image, String),
     /// Close, wait this many seconds, then start over with a fresh capture.
     Delay(u32),
     /// Start recording this area (pixels, relative to the monitor).
@@ -161,6 +178,8 @@ pub enum Outcome {
 }
 
 pub use crate::capture::WindowGrabber;
+pub use edit::{fit, fitted, Edit, Picture};
+pub use window::{window_size, WindowHit, MIN_WINDOW};
 
 /// Per-session settings derived from the user's config.
 #[derive(Clone, Debug)]
@@ -178,12 +197,20 @@ pub struct Options {
     /// The covered windows as they were rendered when the snip started;
     /// preferred over rendering them with `grab_window` once picked.
     pub precaptured: Option<WindowCache>,
+    /// Finds the icons for the list of windows.
+    pub window_icon: Option<IconLoader>,
     /// Framed output: background gradient colours.
     pub frame: Option<(Color, Color)>,
     /// Colours used when framing is switched on in the overlay.
     pub frame_colors: (Color, Color),
     /// What the colour picker copies: "hex", "rgb" or "hsl".
     pub color_format: String,
+    /// Default language used by the translation action.
+    pub translate_language: String,
+    /// Recording format: MP4 or GIF.
+    pub record_format: crate::record::Format,
+    /// Sound included in MP4 recordings.
+    pub record_audio: crate::audio::Source,
     /// Fade menus, tooltips and the like in as they appear.
     pub animate: bool,
 }
@@ -199,9 +226,13 @@ impl Options {
             color: cfg.annotation_color(),
             grab_window: Some(crate::capture::grab_window),
             precaptured: None,
+            window_icon: Some(crate::capture::window_icon),
             frame: cfg.frame.then(|| cfg.frame_colors()),
             frame_colors: cfg.frame_colors(),
             color_format: cfg.color_format.clone(),
+            translate_language: cfg.translate_language.clone(),
+            record_format: crate::record::Format::parse(&cfg.record_format),
+            record_audio: crate::audio::Source::parse(&cfg.record_audio),
             animate: crate::platform::animations_enabled(),
         }
     }
@@ -218,9 +249,13 @@ impl Default for Options {
             color: theme::PALETTE[0],
             grab_window: None,
             precaptured: None,
+            window_icon: None,
             frame: None,
             frame_colors: (theme::ACCENT, Color::rgb(0x7B, 0x2F, 0xF7)),
             color_format: "hex".into(),
+            translate_language: "de".into(),
+            record_format: crate::record::Format::Mp4,
+            record_audio: crate::audio::Source::Off,
             // Off by default so a rendered frame does not depend on timing.
             animate: false,
         }
@@ -243,6 +278,8 @@ struct Win {
 #[derive(Clone)]
 struct Snapshot {
     annotations: Vec<Annotation>,
+    /// See [`Overlay::translated_strings`].
+    translated_strings: Vec<(RectF, String)>,
     /// Where the selection was.
     rect: Option<RectF>,
 }
@@ -252,6 +289,36 @@ struct Mask {
     rect: RectI,
     /// Coverage, `rect.w * rect.h` bytes.
     a: Vec<u8>,
+}
+
+impl Mask {
+    /// The inside of `poly`, as far as it is within `bounds`.
+    fn new(poly: Vec<Pt>, bounds: &RectF) -> Option<Mask> {
+        let first = poly.first()?;
+        let mut bb = RectF::new(first.x, first.y, 0.0, 0.0);
+        for p in &poly {
+            bb = bb.union(&RectF::new(p.x, p.y, 0.0, 0.0));
+        }
+        let rect = bb.intersect(bounds).round();
+        if rect.w < 5 || rect.h < 5 {
+            return None;
+        }
+        // Rasterize the lasso once; coverage doubles as the output alpha.
+        let mut tmp = vec![0u32; (rect.w * rect.h) as usize];
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(first.x, first.y);
+        for p in &poly[1..] {
+            pb.line_to(p.x, p.y);
+        }
+        pb.close();
+        if let Some(path) = pb.finish() {
+            Canvas::new(&mut tmp, rect.w as u32, rect.h as u32)
+                .with_offset(-rect.x as f32, -rect.y as f32)
+                .fill_path(&path, Color::WHITE);
+        }
+        let a: Vec<u8> = tmp.iter().map(|p| (p >> 24) as u8).collect();
+        a.iter().any(|v| *v > 0).then_some(Mask { poly, rect, a })
+    }
 }
 
 struct Selection {
@@ -325,6 +392,8 @@ pub struct Overlay {
     px: Vec<u32>,
     qr_pending: Option<std::sync::mpsc::Receiver<Vec<crate::ocr::QrCode>>>,
     qr_codes: Vec<crate::ocr::QrCode>,
+    /// The translated lines on the snip; a click on one copies it.
+    translated_strings: Vec<(RectF, String)>,
     w: u32,
     h: u32,
     /// The capture as taken, kept only while `px` is a resampled copy.
@@ -335,6 +404,13 @@ pub struct Overlay {
     windows: Vec<Win>,
     /// The same windows at capture resolution.
     captured_windows: Vec<Win>,
+    /// The ones with a title, for the list in window mode.
+    apps: Vec<apps::App>,
+    icons: apps::Icons,
+    /// The marked row of that list, as an index into `apps`.
+    app_hover: Option<usize>,
+    /// Rows scrolled past.
+    app_scroll: f32,
     /// Pixels of `px` replaced by a window rendered on its own, with what
     /// was there before.
     patch: Option<(RectI, Vec<u32>)>,
@@ -399,11 +475,27 @@ pub struct Overlay {
     frame_time: Instant,
     /// When the fades the last frame was in the middle of are over.
     fade_until: Option<Instant>,
-    /// Tests stop the clock to check what a fade looks like part way.
+    /// The picture being edited instead of the screen.
+    picture: Option<Picture>,
+    /// The picture is in a window of its own, with a title bar.
+    windowed: bool,
+    /// That window fills the monitor.
+    fullscreen: bool,
+    /// What was opened for editing, to know if it was changed.
+    baseline: Option<Edit>,
+    /// The picture is a file that can be replaced.
+    replaceable: bool,
+    /// It asks whether to save the changes before it closes.
+    asking: bool,
+    /// An earlier snip opened again, until something is done to it.
+    restored: Option<Edit>,
     /// A markup layer over a running recording (see [`Overlay::live`]).
     live: bool,
     /// The live layer is only showing its markup: no toolbars, no frame.
     live_idle: bool,
+    /// The live layer is for drawing on the screen, without a recording.
+    sketch: bool,
+    /// Tests stop the clock to check what a fade looks like part way.
     #[cfg(test)]
     clock: Option<Instant>,
 }
@@ -446,8 +538,27 @@ impl Overlay {
                 })
             })
             .collect();
+        let apps = windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.title.trim().is_empty() && local.iter().any(|l| l.id == w.id))
+            .map(|(i, w)| apps::App {
+                id: w.id,
+                title: w.title.trim().to_owned(),
+                hidden: !crate::capture::shows_somewhere(
+                    w.rect,
+                    std::slice::from_ref(&shot),
+                    &windows[..i],
+                ),
+                icon: None,
+            })
+            .collect();
         let color = opts.color;
         Self {
+            apps,
+            icons: apps::Icons::default(),
+            app_hover: None,
+            app_scroll: 0.0,
             w: shot.w,
             h: shot.h,
             scale: shot.scale.max(0.5),
@@ -465,6 +576,7 @@ impl Overlay {
             color,
             width_idx: 1,
             annotations: Vec::new(),
+            translated_strings: Vec::new(),
             picked: None,
             hover_markup: None,
             undo: Vec::new(),
@@ -497,8 +609,16 @@ impl Overlay {
             shown: None,
             frame_time: Instant::now(),
             fade_until: None,
+            picture: None,
+            windowed: false,
+            fullscreen: false,
+            baseline: None,
+            replaceable: false,
+            asking: false,
+            restored: None,
             live: false,
             live_idle: false,
+            sketch: false,
             #[cfg(test)]
             clock: None,
         }
@@ -538,6 +658,15 @@ impl Overlay {
         ov.tool = Tool::Pen;
         ov.live = true;
         ov.live_idle = true;
+        ov
+    }
+
+    /// A markup layer over the whole live screen, without a recording. Esc
+    /// and the Done button end it for good.
+    pub fn sketch(w: u32, h: u32, scale: f32, color: Color) -> Self {
+        let screen = RectI::new(0, 0, w as i32, h as i32);
+        let mut ov = Self::live(w, h, scale, screen, color);
+        ov.sketch = true;
         ov
     }
 
@@ -647,6 +776,22 @@ impl Overlay {
         }
     }
 
+    pub fn record_format(&self) -> crate::record::Format {
+        self.opts.record_format
+    }
+
+    pub fn record_audio(&self) -> crate::audio::Source {
+        self.opts.record_audio
+    }
+
+    pub fn set_record_prefs(&mut self, format: crate::record::Format, audio: crate::audio::Source) {
+        if self.opts.record_format != format || self.opts.record_audio != audio {
+            self.opts.record_format = format;
+            self.opts.record_audio = audio;
+            self.dirty = true;
+        }
+    }
+
     pub fn has_selection(&self) -> bool {
         self.sel.is_some() || !matches!(self.drag, Drag::None | Drag::Button(_) | Drag::Pan { .. })
     }
@@ -700,7 +845,8 @@ impl Overlay {
             .qr_pending
             .as_ref()
             .map(|_| now + Duration::from_millis(32));
-        flash.into_iter().chain(fade).chain(scan).min()
+        let icons = matches!(self.icons, apps::Icons::Loading(_)).then_some(frame);
+        flash.into_iter().chain(fade).chain(scan).chain(icons).min()
     }
 
     /// Once per frozen capture, after the first frame is visible.
@@ -746,6 +892,7 @@ impl Overlay {
     }
 
     pub fn tick(&mut self) {
+        self.poll_icons();
         if let Some(rx) = &self.qr_pending {
             match rx.try_recv() {
                 Ok(codes) => {
@@ -780,6 +927,38 @@ impl Overlay {
         RectF::new(0.0, 0.0, self.w as f32, self.h as f32)
     }
 
+    /// Where a selection can be: on the edited picture, or else anywhere on
+    /// the screen.
+    fn area(&self) -> RectF {
+        self.picture.as_ref().map_or(self.bounds(), |p| p.at)
+    }
+
+    /// `r` on whole pixels and within [`Overlay::area`]. A picture shown at
+    /// another size can end between two pixels; what reaches its edge then
+    /// ends exactly there, so that no line of it gets lost.
+    fn fitted_to_area(&self, r: RectF) -> RectF {
+        let (a, r) = (self.area(), r.round().to_f());
+        let snap = |v: f32, lo: f32, hi: f32| {
+            if v < lo + 1.0 {
+                lo
+            } else if v > hi - 1.0 {
+                hi
+            } else {
+                v
+            }
+        };
+        if self.picture.is_none() {
+            return r;
+        }
+        RectF::from_points(
+            Pt::new(snap(r.x, a.x, a.right()), snap(r.y, a.y, a.bottom())),
+            Pt::new(
+                snap(r.right(), a.x, a.right()),
+                snap(r.bottom(), a.y, a.bottom()),
+            ),
+        )
+    }
+
     fn stroke_width(&self) -> f32 {
         theme::WIDTHS[self.width_idx] * self.scale
     }
@@ -792,9 +971,11 @@ impl Overlay {
 
     /// Drop the selection and everything drawn on it.
     pub fn clear_selection(&mut self) {
+        self.asking = false;
         self.restore_patch();
         self.sel = None;
         self.annotations.clear();
+        self.translated_strings.clear();
         self.picked = None;
         self.hover_markup = None;
         self.ann_version += 1;
@@ -811,7 +992,7 @@ impl Overlay {
 
     /// Select the whole monitor.
     pub fn select_all(&mut self) {
-        self.set_selection(self.bounds(), None);
+        self.set_selection(self.area(), None);
     }
 
     /// Select the window with this platform id, as if it had been clicked.
@@ -841,6 +1022,7 @@ impl Overlay {
             self.isolate(win);
         }
         self.annotations.clear();
+        self.translated_strings.clear();
         self.picked = None;
         self.hover_markup = None;
         self.ann_version += 1;
@@ -849,7 +1031,7 @@ impl Overlay {
         self.nudging = false;
         self.tool = Tool::Select;
         self.sel = Some(Selection {
-            rect: rect.intersect(&self.bounds()).round().to_f(),
+            rect: self.fitted_to_area(rect.intersect(&self.area())),
             mask,
         });
         self.started_selection = true;
@@ -869,32 +1051,9 @@ impl Overlay {
         if pts.len() < 3 {
             return;
         }
-        let mut bb = RectF::new(pts[0].x, pts[0].y, 0.0, 0.0);
-        for p in &pts {
-            bb = bb.union(&RectF::new(p.x, p.y, 0.0, 0.0));
+        if let Some(mask) = Mask::new(pts, &self.area()) {
+            self.set_selection(mask.rect.to_f(), Some(mask));
         }
-        let rect = bb.intersect(&self.bounds()).round();
-        if rect.w < 5 || rect.h < 5 {
-            return;
-        }
-        // Rasterize the lasso once; coverage doubles as the output alpha.
-        let mut tmp = vec![0u32; (rect.w * rect.h) as usize];
-        let mut pb = tiny_skia::PathBuilder::new();
-        pb.move_to(pts[0].x, pts[0].y);
-        for p in &pts[1..] {
-            pb.line_to(p.x, p.y);
-        }
-        pb.close();
-        if let Some(path) = pb.finish() {
-            Canvas::new(&mut tmp, rect.w as u32, rect.h as u32)
-                .with_offset(-rect.x as f32, -rect.y as f32)
-                .fill_path(&path, Color::WHITE);
-        }
-        let a: Vec<u8> = tmp.iter().map(|p| (p >> 24) as u8).collect();
-        if a.iter().all(|v| *v == 0) {
-            return;
-        }
-        self.set_selection(rect.to_f(), Some(Mask { poly: pts, rect, a }));
     }
 
     fn handle_points(r: RectF) -> [(Handle, Pt); 8] {
@@ -953,8 +1112,23 @@ impl Overlay {
         }
     }
 
+    /// `r` moved by (`dx`, `dy`), as far as there is room.
+    fn moved_within_area(&self, r: RectF, dx: f32, dy: f32) -> RectF {
+        let a = self.area();
+        let go = |v: f32, d: f32, lo: f32, hi: f32| {
+            let hi = hi.max(lo);
+            (v + d).round().clamp(lo, hi)
+        };
+        RectF::new(
+            go(r.x, dx, a.x, a.right() - r.w),
+            go(r.y, dy, a.y, a.bottom() - r.h),
+            r.w,
+            r.h,
+        )
+    }
+
     fn resized(&self, handle: Handle, orig: RectF, p: Pt) -> RectF {
-        let b = self.bounds();
+        let b = self.area();
         let p = Pt::new(p.x.clamp(b.x, b.right()), p.y.clamp(b.y, b.bottom()));
         let (mut x0, mut y0, mut x1, mut y1) = (orig.x, orig.y, orig.right(), orig.bottom());
         match handle {
@@ -967,9 +1141,7 @@ impl Overlay {
             Handle::E | Handle::Ne | Handle::Se => x1 = p.x,
             _ => {}
         }
-        RectF::from_points(Pt::new(x0, y0), Pt::new(x1, y1))
-            .round()
-            .to_f()
+        self.fitted_to_area(RectF::from_points(Pt::new(x0, y0), Pt::new(x1, y1)))
     }
 
     fn window_at(&self, p: Pt) -> Option<Win> {
@@ -1066,12 +1238,14 @@ impl Overlay {
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             annotations: self.annotations.clone(),
+            translated_strings: self.translated_strings.clone(),
             rect: self.sel.as_ref().map(|s| s.rect),
         }
     }
 
     fn restore(&mut self, snap: Snapshot) {
         self.annotations = snap.annotations;
+        self.translated_strings = snap.translated_strings;
         self.picked = None;
         self.hover_markup = None;
         self.ann_version += 1;
@@ -1119,6 +1293,7 @@ impl Overlay {
         if self.sel.as_ref().is_some_and(|s| s.rect != orig) {
             let snap = Snapshot {
                 annotations: self.annotations.clone(),
+                translated_strings: self.translated_strings.clone(),
                 rect: Some(orig),
             };
             self.push_undo(snap);
@@ -1204,6 +1379,81 @@ impl Overlay {
         }
     }
 
+    /// Put the translated lines over the original ones.
+    pub fn apply_translations(&mut self, result: Result<Vec<crate::ocr::Translation>, String>) {
+        let Some(sel) = self.selection() else {
+            return;
+        };
+        match result {
+            Ok(lines) if !lines.is_empty() => {
+                self.commit_text();
+                self.checkpoint();
+                self.translated_strings.clear();
+                for line in lines {
+                    let r = line.rect;
+                    let r = RectF::new(r.x + sel.x as f32, r.y + sel.y as f32, r.w, r.h)
+                        .inflate(2.0 * self.scale)
+                        .intersect(&sel.to_f());
+                    if r.is_empty() || line.text.is_empty() {
+                        continue;
+                    }
+                    // As big as the original, or smaller to fit its width.
+                    let (tw, th) = text_size(&line.text, 100.0);
+                    let size = 100.0 * (r.h / th).min((r.w - 2.0 * self.scale) / tw);
+                    let size = size.max(7.0 * self.scale);
+                    let pos = Pt::new(
+                        r.x + self.scale,
+                        r.y + (r.h - text_size(&line.text, size).1) / 2.0,
+                    );
+                    let paper = self.paper_color(r);
+                    self.annotations.push(Annotation {
+                        shape: Shape::Fill(r),
+                        color: paper,
+                        width: 0.0,
+                    });
+                    let shape = Shape::Text {
+                        pos,
+                        text: line.text.clone(),
+                        size,
+                    };
+                    self.annotations.push(Annotation {
+                        shape,
+                        color: crate::annotate::ink_on(paper),
+                        width: 0.0,
+                    });
+                    self.translated_strings.push((r, line.text));
+                }
+                self.ann_version += 1;
+                self.flash("Translated. Click a line to copy it.");
+            }
+            Ok(_) => self.flash("No text found"),
+            Err(e) => self.flash(e),
+        }
+    }
+
+    /// The most common colour along the edge of `r`: what text in it is
+    /// written on.
+    fn paper_color(&self, r: RectF) -> Color {
+        let r = r
+            .round()
+            .intersect(&RectI::new(0, 0, self.w as i32, self.h as i32));
+        let mut seen: std::collections::HashMap<u32, u32> = Default::default();
+        let at = |x: i32, y: i32| self.px[(y * self.w as i32 + x) as usize];
+        if !r.is_empty() {
+            for x in r.x..r.right() {
+                *seen.entry(at(x, r.y)).or_default() += 1;
+                *seen.entry(at(x, r.bottom() - 1)).or_default() += 1;
+            }
+            for y in r.y..r.bottom() {
+                *seen.entry(at(r.x, y)).or_default() += 1;
+                *seen.entry(at(r.right() - 1, y)).or_default() += 1;
+            }
+        }
+        seen.into_iter()
+            .max_by_key(|(_, n)| *n)
+            .map_or(Color::WHITE, |(px, _)| Color::from_u32(px))
+    }
+
     // ---- output ------------------------------------------------------------
 
     fn finish(&mut self, kind: Finish) {
@@ -1211,8 +1461,20 @@ impl Overlay {
         if self.live {
             return;
         }
-        if let Some(img) = self.compose() {
+        if let Some(img) = self.export() {
             self.outcome = Some(Outcome::Finish(kind, img));
+        }
+    }
+
+    fn translate(&mut self, language: impl Into<String>) {
+        self.commit_text();
+        if self.live {
+            return;
+        }
+        // Without a frame or markup, so that lines are where they were found.
+        if let Some(img) = self.compose_with(false) {
+            self.flash("Translating...");
+            self.outcome = Some(Outcome::Translate(img, language.into()));
         }
     }
 
@@ -1293,6 +1555,7 @@ impl Overlay {
             self.cursor_inside = false;
             self.hover_btn = None;
             self.hover_window = None;
+            self.app_hover = None;
             self.dirty = true;
         }
     }
@@ -1305,6 +1568,9 @@ impl Overlay {
         self.cursor_inside = true;
         self.dirty = true;
 
+        if self.asking {
+            return;
+        }
         if self.menu.is_some() {
             let hover = self.menu_hit(m);
             if let Some(m) = &mut self.menu {
@@ -1342,9 +1608,7 @@ impl Overlay {
             }
             Drag::Move { grab, orig } => {
                 let (dx, dy) = (p.x - grab.x, p.y - grab.y);
-                let nx = (orig.x + dx).clamp(0.0, (b.w - orig.w).max(0.0));
-                let ny = (orig.y + dy).clamp(0.0, (b.h - orig.h).max(0.0));
-                let rect = RectF::new(nx.round(), ny.round(), orig.w, orig.h);
+                let rect = self.moved_within_area(orig, dx, dy);
                 if let Some(sel) = &mut self.sel {
                     sel.rect = rect;
                 }
@@ -1373,6 +1637,7 @@ impl Overlay {
         if self.sel.is_none() && self.ui.mode == Mode::Window && !bars.contains(m) {
             self.hover_window = self.window_at(p).map(|w| w.rect);
         }
+        self.hover_app(bars.apps.as_ref().and_then(|l| l.hit(m)));
         self.hover_markup = None;
         if self.tool == Tool::Select && !self.palette && !bars.contains(m) {
             self.hover_markup = self.markup_at(p);
@@ -1380,6 +1645,10 @@ impl Overlay {
     }
 
     pub fn pointer_button(&mut self, button: Button, pressed: bool) {
+        if self.asking {
+            return self.question_button(button, pressed);
+        }
+        self.restored = None;
         self.dirty = true;
         if self.menu.is_some() {
             match (button, pressed) {
@@ -1438,6 +1707,9 @@ impl Overlay {
             return;
         }
         if bars.contains(self.mouse) {
+            if let Some(i) = bars.apps.and_then(|l| l.hit(self.mouse)) {
+                self.pick_app(i);
+            }
             return;
         }
         // A run of arrow keys ends here.
@@ -1448,6 +1720,20 @@ impl Overlay {
             return;
         }
         self.commit_text();
+        if self.tool == Tool::Select {
+            // Only where the translation still is: it may have been erased.
+            let shown = |r: &RectF| self.annotations.iter().any(|a| a.shape == Shape::Fill(*r));
+            let text = self
+                .translated_strings
+                .iter()
+                .find(|(r, _)| r.contains(p) && shown(r))
+                .map(|(_, text)| text.clone());
+            if let Some(text) = text {
+                self.flash("Copied");
+                self.outcome = Some(Outcome::CopyText(text));
+                return;
+            }
+        }
         if self.sel.is_none() {
             self.press_selecting(p);
         } else {
@@ -1610,7 +1896,7 @@ impl Overlay {
                 self.hover_btn = self.bars().hit(m);
             }
             Drag::NewRect { start } => {
-                let rect = RectF::from_points(start, p).intersect(&self.bounds());
+                let rect = RectF::from_points(start, p).intersect(&self.area());
                 if rect.w >= 3.0 && rect.h >= 3.0 {
                     self.set_selection(rect, None);
                 } else if start.dist(p) < 3.0 {
@@ -1832,13 +2118,16 @@ impl Overlay {
     }
 
     pub fn scroll(&mut self, dy: f32) {
-        if dy == 0.0 {
+        if dy == 0.0 || self.asking {
             return;
         }
         if self.mods.ctrl {
             // Ctrl + wheel zooms in and out around the pointer.
             let at = self.mouse;
             self.zoom_by(WHEEL_ZOOM.powf(dy.clamp(-3.0, 3.0)), at);
+            return;
+        }
+        if self.menu.is_none() && self.scroll_apps(dy) {
             return;
         }
         if self.hover_btn.is_none() && self.zoom > 1.0 {
@@ -1862,6 +2151,10 @@ impl Overlay {
             };
             self.ui.delay = STEPS[n];
             self.dirty = true;
+        } else if self.hover_btn == Some(Btn::RecordFormat) {
+            self.toggle_record_format();
+        } else if self.hover_btn == Some(Btn::RecordAudio) {
+            self.cycle_record_audio(dy > 0.0);
         } else if self.sel.is_some() && self.tool.has_style() {
             let max = theme::WIDTHS.len() - 1;
             self.width_idx = if dy > 0.0 {
@@ -1900,16 +2193,25 @@ impl Overlay {
             self.palette = false;
         } else if self.picked.is_some() {
             self.picked = None;
-        } else if self.sel.is_some() && !self.live {
+        } else if self.fullscreen {
+            self.outcome = Some(Outcome::LeaveFullscreen);
+        } else if self.sel.is_some() && !self.live && self.picture.is_none() && !self.has_changes()
+        {
             self.clear_selection();
         } else {
-            self.outcome = Some(Outcome::Cancel);
+            self.request_close();
         }
     }
 
     /// Enter / double click: the primary action for the current state.
     fn confirm(&mut self) {
         if self.sel.is_none() {
+            return;
+        }
+        if self.sketch {
+            // Ending it removes the drawing: not by a stray Enter or double
+            // click, only with Esc or the Done button.
+            self.commit_text();
             return;
         }
         if self.live {
@@ -1937,10 +2239,36 @@ impl Overlay {
     }
 
     pub fn key(&mut self, key: Key) {
+        self.restored = None;
         self.dirty = true;
+        if self.asking {
+            return self.question_key(key);
+        }
         if let Some(menu) = &mut self.menu {
+            if menu.searchable {
+                match key {
+                    Key::Char(c) if !self.mods.ctrl && !c.is_control() => {
+                        menu.search.push(c);
+                        menu.items =
+                            menu::language_items(&menu.search, &self.opts.translate_language);
+                        menu.hover = (!menu.items.is_empty()).then_some(0);
+                        return;
+                    }
+                    Key::Backspace => {
+                        menu.search.pop();
+                        menu.items =
+                            menu::language_items(&menu.search, &self.opts.translate_language);
+                        menu.hover = None;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             let n = menu.items.len();
             let step = |from: Option<usize>, fwd: bool| {
+                if n == 0 {
+                    return None;
+                }
                 let mut i = from.unwrap_or(if fwd { n - 1 } else { 0 });
                 for _ in 0..n {
                     i = if fwd { (i + 1) % n } else { (i + n - 1) % n };
@@ -1983,7 +2311,11 @@ impl Overlay {
         }
         match key {
             Key::Escape => self.step_back(),
-            Key::Enter => self.confirm(),
+            Key::Enter => match self.app_hover {
+                Some(i) if self.sel.is_none() => self.pick_app(i),
+                _ => self.confirm(),
+            },
+            Key::Up | Key::Down if self.sel.is_none() => self.step_app(key == Key::Down),
             Key::Char(c) if self.mods.ctrl => self.ctrl_shortcut(c),
             Key::Char(c) => self.plain_shortcut(c.to_ascii_lowercase()),
             Key::Left | Key::Right | Key::Up | Key::Down if self.picked.is_some() => {
@@ -2089,7 +2421,7 @@ impl Overlay {
             Key::Up => (0.0, -step),
             _ => (0.0, step),
         };
-        let b = self.bounds();
+        let b = self.area();
         let Some(r) = self.sel.as_ref().map(|s| s.rect) else {
             return;
         };
@@ -2098,16 +2430,11 @@ impl Overlay {
             RectF::new(
                 r.x,
                 r.y,
-                (r.w + dx).clamp(1.0, b.w - r.x),
-                (r.h + dy).clamp(1.0, b.h - r.y),
+                (r.w + dx).clamp(1.0, (b.right() - r.x).max(1.0)),
+                (r.h + dy).clamp(1.0, (b.bottom() - r.y).max(1.0)),
             )
         } else {
-            RectF::new(
-                (r.x + dx).clamp(0.0, b.w - r.w),
-                (r.y + dy).clamp(0.0, b.h - r.h),
-                r.w,
-                r.h,
-            )
+            self.moved_within_area(r, dx, dy)
         };
         if moved == r {
             return;
@@ -2481,6 +2808,7 @@ impl Overlay {
         self.dirty = true;
         match btn {
             Btn::Kind(k) => {
+                self.app_hover = None;
                 if k == Kind::Record {
                     // Recordings show the live screen, not an isolated window.
                     self.restore_patch();
@@ -2498,12 +2826,13 @@ impl Overlay {
             }
             Btn::Mode(m) => {
                 self.ui.mode = m;
+                self.app_hover = None;
                 if m == Mode::Fullscreen && self.sel.is_none() {
                     self.select_all();
                 }
             }
             Btn::Delay => self.outcome = Some(Outcome::Delay(self.ui.delay)),
-            Btn::Cancel => self.outcome = Some(Outcome::Cancel),
+            Btn::Cancel => self.request_close(),
             Btn::Tool(t) => {
                 self.commit_text();
                 self.set_tool(t);
@@ -2552,8 +2881,25 @@ impl Overlay {
                 self.width_idx = (i as usize).min(theme::WIDTHS.len() - 1);
                 self.restyle_markup(false);
             }
+            Btn::RecordFormat => self.toggle_record_format(),
+            Btn::RecordAudio => {
+                if self.menu.as_ref().is_some_and(|m| m.is_record_audio()) {
+                    self.menu = None;
+                } else if let Some(r) = self
+                    .bars()
+                    .iter()
+                    .flat_map(|b| b.slots.iter())
+                    .find(|sl| sl.btn == Btn::RecordAudio)
+                    .map(|sl| sl.rect)
+                {
+                    self.open_audio_menu(r);
+                }
+            }
             Btn::Record => self.confirm(),
-            Btn::Done => self.confirm(),
+            Btn::Done => {
+                self.commit_text();
+                self.outcome = Some(Outcome::Cancel);
+            }
             Btn::Clear => {
                 self.text_edit = None;
                 if !self.annotations.is_empty() {
@@ -2566,7 +2912,54 @@ impl Overlay {
         }
     }
 
+    fn toggle_record_format(&mut self) {
+        use crate::audio::Source;
+        use crate::record::Format;
+        match self.opts.record_format {
+            Format::Gif => {
+                self.opts.record_format = Format::Mp4;
+                if self.opts.record_audio == Source::Off {
+                    self.opts.record_audio = Source::System;
+                }
+                let msg = match self.opts.record_audio {
+                    Source::System => "MP4 with computer sound",
+                    Source::Mic => "MP4 with microphone",
+                    Source::Both => "MP4 with computer sound & mic",
+                    Source::Off => "MP4",
+                };
+                self.flash(msg);
+            }
+            Format::Mp4 => {
+                self.opts.record_format = Format::Gif;
+                self.flash("GIF (no sound)");
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn cycle_record_audio(&mut self, forward: bool) {
+        use crate::audio::Source;
+        const ALL: [Source; 4] = [Source::Off, Source::System, Source::Mic, Source::Both];
+        let i = ALL
+            .iter()
+            .position(|s| *s == self.opts.record_audio)
+            .unwrap_or(0);
+        let n = if forward {
+            (i + 1) % ALL.len()
+        } else {
+            (i + ALL.len() - 1) % ALL.len()
+        };
+        self.opts.record_audio = ALL[n];
+        self.dirty = true;
+    }
+
     pub fn cursor_kind(&self) -> CursorKind {
+        if let Some(hit) = self.window_hit() {
+            return window::hit_cursor(hit);
+        }
+        if self.asking {
+            return self.question_cursor();
+        }
         if let Some(m) = &self.menu {
             return if m.hover.is_some() {
                 CursorKind::Pointer
@@ -2587,6 +2980,9 @@ impl Overlay {
                 return CursorKind::Pointer;
             }
             if self.bars().contains(self.mouse) {
+                if self.app_hover.is_some() {
+                    return CursorKind::Pointer;
+                }
                 return CursorKind::Default;
             }
         }
@@ -2607,7 +3003,10 @@ impl Overlay {
             return handle_cursor(h);
         }
         if self.adjustable() {
-            return if inside {
+            return if inside && self.picture.is_some() && sel.rect == self.area() {
+                // All of the picture: there is nowhere to move it.
+                CursorKind::Default
+            } else if inside {
                 CursorKind::Move
             } else {
                 CursorKind::Crosshair

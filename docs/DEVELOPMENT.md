@@ -57,6 +57,7 @@ src/
   app.rs         winit event loop, overlay / status / settings windows, tray icon
   overlay/       the capture UI as a pure state machine (input events in, pixels out),
                  including the right-click menu (overlay/menu.rs)
+                 and the list of open windows (overlay/apps.rs)
   annotate.rs    markup objects: drawing and hit testing
   gfx/           canvas, text and icon rendering on a u32 pixel buffer
   brand.rs       the Krab mark (app and tray icon)
@@ -64,6 +65,10 @@ src/
   platform/      GDI capture on Windows, xcap on macOS / Linux, autostart
   hud.rs         toast, countdown and recording indicator
   settings.rs    the settings window as a pure state machine (like the overlay)
+  settings/      its captures page, menus and questions (settings/captures.rs)
+  titlebar.rs    the title bar of the settings and the edit window
+  gallery.rs     what the captures page lists, and its preview pictures
+  full.rs        full captures (beta): all screens and windows kept with a snip
   hotkey.rs      global shortcuts: registration, conflict status, recording key presses
   record.rs      region recording (ffmpeg or GIF)
   ocr.rs         text extraction and QR codes

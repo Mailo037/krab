@@ -699,6 +699,47 @@ fn record_kind_disables_freeform() {
 }
 
 #[test]
+fn record_bar_toggles_between_gif_and_mp4_with_sound() {
+    let mut o = overlay(Mode::Rect);
+    o.set_record_prefs(crate::record::Format::Gif, crate::audio::Source::Off);
+    o.activate(Btn::Kind(Kind::Record));
+    drag(&mut o, (40.0, 40.0), (240.0, 140.0));
+
+    let has_btn = |o: &Overlay, btn: Btn| {
+        o.bars()
+            .iter()
+            .flat_map(|b| b.slots.iter())
+            .any(|s| s.btn == btn)
+    };
+    assert!(has_btn(&o, Btn::RecordFormat));
+    assert!(!has_btn(&o, Btn::RecordAudio));
+
+    // Switch GIF -> MP4: audio automatically enables and sound picker appears.
+    o.activate(Btn::RecordFormat);
+    assert_eq!(o.record_format(), crate::record::Format::Mp4);
+    assert_eq!(o.record_audio(), crate::audio::Source::System);
+    assert!(has_btn(&o, Btn::RecordAudio));
+
+    // Wheel over the sound button cycles audio sources.
+    let slot = o
+        .bars()
+        .iter()
+        .flat_map(|b| b.slots.iter())
+        .find(|s| s.btn == Btn::RecordAudio)
+        .unwrap()
+        .rect;
+    o.pointer_moved(slot.center().x, slot.center().y);
+    o.scroll(1.0);
+    assert_eq!(o.record_audio(), crate::audio::Source::Mic);
+    o.scroll(1.0);
+    assert_eq!(o.record_audio(), crate::audio::Source::Both);
+
+    // Clicking the sound button opens its menu.
+    o.activate(Btn::RecordAudio);
+    assert!(o.menu.as_ref().is_some_and(|m| m.is_record_audio()));
+}
+
+#[test]
 fn delay_button_requests_a_delayed_restart() {
     let mut o = overlay(Mode::Rect);
     // Hover the delay button, scroll to change, click.
@@ -2044,6 +2085,52 @@ fn live_markup_includes_text_while_it_is_typed() {
 }
 
 #[test]
+fn a_sketch_covers_the_screen_and_only_escape_or_done_ends_it() {
+    let mut o = Overlay::sketch(W, H, 1.0, theme::PALETTE[0]);
+    o.set_drawing(true);
+    // The pen works right away, from one corner to the other.
+    drag(&mut o, (5.0, 5.0), (W as f32 - 5.0, 300.0));
+    assert_eq!(o.markup().len(), 1);
+    let buf = render_live(&mut o);
+    assert_eq!(buf[(600 * W + 3) as usize], 0x0100_0000, "catches clicks");
+
+    // Enter and a double click must not throw the drawing away.
+    o.key(Key::Enter);
+    o.key(Key::Char('v'));
+    click(&mut o, (400.0, 500.0));
+    click(&mut o, (400.0, 500.0));
+    assert!(o.take_outcome().is_none());
+
+    // Put aside, only the drawing stays; then it goes on where it was.
+    o.set_drawing(false);
+    let buf = render_live(&mut o);
+    assert_eq!(buf[(600 * W + 3) as usize], 0, "clicks go through");
+    assert!(buf.iter().any(|p| p >> 24 > 0x80), "the drawing is there");
+    o.set_drawing(true);
+    o.key(Key::Char('p'));
+    drag(&mut o, (100.0, 400.0), (200.0, 450.0));
+    assert_eq!(o.markup().len(), 2);
+
+    o.activate(Btn::Done);
+    assert!(matches!(o.take_outcome(), Some(Outcome::Cancel)));
+    o.key(Key::Escape);
+    assert!(matches!(o.take_outcome(), Some(Outcome::Cancel)));
+}
+
+#[test]
+fn markup_left_on_the_screen_can_be_cleared_without_drawing_again() {
+    let mut o = live();
+    drag(&mut o, (150.0, 150.0), (300.0, 250.0));
+    o.set_drawing(false);
+    render_live(&mut o);
+    // Put aside, keys no longer reach it: the shortcut clears it directly.
+    o.activate(Btn::Clear);
+    assert!(o.markup().is_empty());
+    assert!(!o.is_drawing());
+    assert!(render_live(&mut o).iter().all(|p| *p == 0), "nothing left");
+}
+
+#[test]
 fn markup_drawn_before_a_recording_goes_with_it() {
     let mut o = overlay(Mode::Rect);
     o.activate(Btn::Kind(Kind::Record));
@@ -2104,4 +2191,613 @@ fn qr_corners_and_click_leave_drag_selection_available() {
     drag(&mut o, (460., 360.), (600., 500.));
     assert!(o.has_selection());
     assert!(o.take_outcome().is_none());
+}
+
+#[test]
+fn a_translation_covers_the_line_and_a_click_copies_it() {
+    let mut o = overlay(Mode::Rect);
+    drag(&mut o, (100.0, 100.0), (500.0, 400.0));
+    let line = crate::ocr::Translation {
+        text: "Hallo".into(),
+        rect: RectF::new(50.0, 60.0, 120.0, 20.0),
+    };
+    o.apply_translations(Ok(vec![line]));
+    let covered = RectF::new(148.0, 158.0, 124.0, 24.0);
+    let boxes: Vec<RectF> = o.annotations.iter().map(|a| a.frame()).collect();
+    assert_eq!(boxes[0], covered);
+    // The text stays inside the box it replaces.
+    assert!(boxes[1].y >= covered.y && boxes[1].bottom() <= covered.bottom() + 0.1);
+    assert!(boxes[1].right() <= covered.right());
+
+    click(&mut o, (200.0, 170.0));
+    assert!(matches!(o.take_outcome(), Some(Outcome::CopyText(t)) if t == "Hallo"));
+    // Undone, there is nothing to copy any more; redone, there is again.
+    o.undo();
+    assert!(o.annotations.is_empty() && o.translated_strings.is_empty());
+    o.redo();
+    assert_eq!(o.translated_strings.len(), 1);
+}
+
+#[test]
+fn searching_languages_survives_finding_none() {
+    let mut o = overlay(Mode::Rect);
+    drag(&mut o, (100.0, 100.0), (500.0, 400.0));
+    let mut menu = Overlay::button_menu(
+        RectF::new(200.0, 200.0, 0.0, 0.0),
+        menu::language_items("", "fr"),
+    );
+    assert_eq!(menu.items[0], Some(menu::Item::TranslateTo("fr", "French")));
+    menu.searchable = true;
+    o.show_menu(menu);
+    for c in "xyz".chars() {
+        o.key(Key::Char(c));
+    }
+    o.key(Key::Down);
+    o.key(Key::Enter);
+    for _ in 0..3 {
+        o.key(Key::Backspace);
+    }
+    for c in "jap".chars() {
+        o.key(Key::Char(c));
+    }
+    o.key(Key::Enter);
+    assert!(matches!(o.take_outcome(), Some(Outcome::Translate(_, l)) if l == "ja"));
+}
+
+#[test]
+fn an_edited_snip_opens_again_as_it_was() {
+    let mut o = overlay(Mode::Rect);
+    drag(&mut o, (100.0, 100.0), (500.0, 400.0));
+    o.set_tool(Tool::Arrow);
+    drag(&mut o, (150.0, 150.0), (300.0, 250.0));
+    o.key(Key::Enter);
+    let (_, first) = finished(&mut o);
+    let edit = o.edit_state(0).unwrap();
+    let json = serde_json::to_string(&edit).unwrap();
+    let edit: Edit = serde_json::from_str(&json).unwrap();
+    let (px, w, h) = o.take_screen();
+
+    let again = Shot { px, w, h, ..shot() };
+    let shared = overlay(Mode::Rect).shared();
+    let mut o = Overlay::new(again, &[], Options::default(), shared);
+    o.restore_edit(edit);
+    o.key(Key::Enter);
+    assert_eq!(finished(&mut o).1, first);
+
+    // Another area of the same screen can be picked.
+    o.key(Key::Escape);
+    drag(&mut o, (600.0, 500.0), (700.0, 560.0));
+    assert_eq!(o.selection(), Some(RectI::new(600, 500, 100, 60)));
+    assert_eq!(o.annotation_count(), 0);
+}
+
+#[test]
+fn a_freeform_snip_opens_again_with_its_outline() {
+    let mut o = overlay(Mode::Freeform);
+    o.pointer_moved(200.0, 200.0);
+    o.pointer_button(Button::Left, true);
+    for p in [(400.0, 210.0), (390.0, 380.0), (210.0, 350.0)] {
+        o.pointer_moved(p.0, p.1);
+    }
+    o.pointer_button(Button::Left, false);
+    let first = o.compose().unwrap();
+    let edit = o.edit_state(0).unwrap();
+    assert!(edit.lasso.is_some());
+    let mut o = overlay(Mode::Rect);
+    o.restore_edit(edit);
+    assert_eq!(o.compose().unwrap(), first);
+}
+
+#[test]
+fn a_big_picture_is_edited_at_its_own_size() {
+    // Twice as wide as the monitor.
+    let (w, h) = (2 * W, 600);
+    let px: Vec<u32> = (0..w * h).map(|i| src_px(i % w, i / w)).collect();
+    let (k, x, y) = fit(w, h, W, H);
+    assert_eq!((k, x, y), (0.5, 0.0, 250.0));
+    let screen = Shot {
+        px: fitted(&px, w, h, W, H),
+        ..shot()
+    };
+    let shared = overlay(Mode::Rect).shared();
+    let mut o = Overlay::new(screen, &[], Options::default(), shared);
+    let mut alpha = vec![255u8; (w * h) as usize];
+    alpha[0] = 0;
+    o.set_picture(Picture {
+        w,
+        h,
+        px: px.clone(),
+        alpha: Some(alpha),
+        at: RectF::new(x, y, w as f32 * k, h as f32 * k),
+    });
+    let img = o.export().unwrap();
+    assert_eq!((img.w, img.h), (w, h));
+    assert_eq!(pixel(&img, 0, 0)[3], 0, "stays see-through");
+    assert_eq!(pixel(&img, 1501, 77), [0, (1501 & 0xFF) as u8, 77, 255]);
+
+    // Markup lands where it was drawn, at full size.
+    o.annotations.push(Annotation {
+        shape: Shape::Fill(RectF::new(500.0, 300.0, 10.0, 10.0)),
+        color: Color::rgb(9, 8, 7),
+        width: 0.0,
+    });
+    let img = o.export().unwrap();
+    assert_eq!(pixel(&img, 1010, 110), [9, 8, 7, 255]);
+    assert_ne!(pixel(&img, 1022, 110), [9, 8, 7, 255]);
+}
+
+/// An overlay with a `w` x `h` picture in a window of its own.
+fn picture_window(w: u32, h: u32) -> Overlay {
+    let (ww, wh) = window_size(w, h, 1.0, 2560, 1440).unwrap();
+    let screen = Shot {
+        px: vec![0xFF00_0000; (ww * wh) as usize],
+        w: ww,
+        h: wh,
+        ..shot()
+    };
+    let shared = overlay(Mode::Rect).shared();
+    let mut o = Overlay::new(screen, &[], Options::default(), shared);
+    o.set_picture_window(Picture {
+        w,
+        h,
+        px: (0..w * h).map(|i| src_px(i % w, i / w)).collect(),
+        alpha: None,
+        at: RectF::default(),
+    });
+    o
+}
+
+fn resize_to(o: &mut Overlay, w: u32, h: u32) {
+    o.render(&mut vec![0u32; (w * h) as usize], w, h);
+}
+
+#[test]
+fn only_a_picture_as_big_as_the_monitor_covers_it() {
+    assert_eq!(window_size(353, 93, 1.0, 2560, 1440), Some((720, 520)));
+    assert_eq!(window_size(353, 93, 1.5, 2560, 1440), Some((1080, 780)));
+    assert_eq!(window_size(1000, 800, 1.0, 2560, 1440), Some((1096, 976)));
+    // A long scrolling capture: the window stays on the monitor.
+    assert_eq!(window_size(900, 9000, 1.0, 2560, 1440), Some((996, 1296)));
+    assert_eq!(window_size(2560, 1440, 1.0, 2560, 1440), None);
+    // No room for a window.
+    assert_eq!(window_size(353, 93, 1.0, 750, 500), None);
+}
+
+#[test]
+fn the_edit_window_has_controls_and_can_be_dragged() {
+    use crate::titlebar::Control;
+    use winit::window::ResizeDirection;
+    let mut o = picture_window(353, 93);
+    let at = |o: &mut Overlay, x: f32, y: f32| {
+        o.pointer_moved(x, y);
+        o.window_hit()
+    };
+    let w = o.w as f32;
+    for (x, control) in [
+        (w - 20.0, Control::Close),
+        (w - 52.0, Control::Fullscreen),
+        (w - 84.0, Control::Minimize),
+    ] {
+        assert_eq!(at(&mut o, x, 20.0), Some(WindowHit::Control(control)));
+    }
+    assert_eq!(at(&mut o, 200.0, 20.0), Some(WindowHit::Drag));
+    assert_eq!(at(&mut o, 40.0, 300.0), Some(WindowHit::Drag));
+    let east = WindowHit::Resize(ResizeDirection::East);
+    assert_eq!(at(&mut o, w - 1.0, 300.0), Some(east));
+    // The picture, its handles and the toolbar do what they always do.
+    let sel = o.selection().unwrap().to_f();
+    let bar = o.bars().main.unwrap().rect.center();
+    for p in [sel.center(), Pt::new(sel.x - 3.0, sel.y - 3.0), bar] {
+        assert_eq!(at(&mut o, p.x, p.y), None, "{p:?}");
+    }
+    // Full screen: nothing to resize, and Esc goes back to the window.
+    o.set_fullscreen(true);
+    assert_ne!(at(&mut o, w - 1.0, 300.0), Some(east));
+    o.key(Key::Escape);
+    assert!(matches!(o.take_outcome(), Some(Outcome::LeaveFullscreen)));
+    o.set_fullscreen(false);
+    o.key(Key::Escape);
+    assert!(matches!(o.take_outcome(), Some(Outcome::Cancel)));
+}
+
+#[test]
+fn resizing_the_edit_window_keeps_picture_and_markup() {
+    let mut o = picture_window(800, 600);
+    let before = o.export().unwrap();
+    assert_eq!((before.w, before.h), (800, 600));
+    let at = o.picture.as_ref().unwrap().at;
+    assert_eq!((at.w, at.h), (800.0, 600.0), "actual size");
+    o.checkpoint();
+    o.annotations.push(Annotation {
+        shape: Shape::Fill(RectF::new(at.x + 100.0, at.y + 200.0, 40.0, 40.0)),
+        color: Color::rgb(9, 8, 7),
+        width: 0.0,
+    });
+    let marked = o.export().unwrap();
+    assert_eq!(pixel(&marked, 120, 220), [9, 8, 7, 255]);
+
+    // Full screen: the same size, in the middle of more room.
+    resize_to(&mut o, 2560, 1440);
+    assert_eq!(o.picture.as_ref().unwrap().at.w, 800.0);
+    assert_eq!(o.export().unwrap(), marked);
+    // Too small for it: shown smaller, the result stays as big as it was.
+    resize_to(&mut o, 720, 520);
+    assert!(o.picture.as_ref().unwrap().at.w < 800.0);
+    let small = o.export().unwrap();
+    assert_eq!((small.w, small.h), (800, 600));
+    assert_eq!(pixel(&small, 120, 220), [9, 8, 7, 255]);
+    assert_ne!(pixel(&small, 95, 220), [9, 8, 7, 255]);
+    // And back, with undo still knowing what was there.
+    resize_to(&mut o, 2560, 1440);
+    o.undo();
+    assert_eq!(o.export().unwrap(), before);
+}
+
+#[test]
+fn the_edit_window_always_has_the_picture_selected() {
+    let mut o = picture_window(800, 600);
+    let whole = o.selection();
+    o.clear_selection();
+    resize_to(&mut o, 900, 800);
+    assert!(o.has_selection());
+    o.key(Key::Char('v'));
+    o.set_mods(Mods {
+        ctrl: true,
+        ..Mods::default()
+    });
+    o.key(Key::Char('a'));
+    assert_eq!(o.export().map(|i| (i.w, i.h)), Some((800, 600)));
+    assert!(whole.is_some());
+}
+
+#[test]
+fn every_way_to_close_an_edit_asks_about_changes() {
+    let mark = || Annotation {
+        shape: Shape::Fill(RectF::new(300.0, 200.0, 10.0, 10.0)),
+        color: Color::rgb(9, 8, 7),
+        width: 0.0,
+    };
+    // A picture as big as the monitor has no window of its own.
+    let mut big = overlay(Mode::Rect);
+    big.set_picture(Picture {
+        w: W,
+        h: H,
+        px: vec![0xFF2A_2B30; (W * H) as usize],
+        alpha: None,
+        at: RectF::new(0.0, 0.0, W as f32, H as f32),
+    });
+    // A full capture that had markup already.
+    let mut full = overlay(Mode::Rect);
+    full.restore_edit(Edit {
+        monitor: 0,
+        rect: RectF::new(100.0, 100.0, 400.0, 300.0),
+        window: None,
+        lasso: None,
+        framed: false,
+        markup: vec![mark()],
+    });
+    for mut o in [big, full, picture_window(800, 600)] {
+        // Unchanged: there is nothing to ask.
+        assert!(!o.has_changes());
+        o.activate(Btn::Cancel);
+        assert!(!o.is_asking());
+        assert!(matches!(o.take_outcome(), Some(Outcome::Cancel)));
+        o.checkpoint();
+        o.annotations.push(mark());
+        for close in [
+            |o: &mut Overlay| o.activate(Btn::Cancel),
+            |o: &mut Overlay| o.key(Key::Escape),
+        ] {
+            close(&mut o);
+            assert!(o.is_asking() && o.take_outcome().is_none());
+            o.key(Key::Escape);
+            assert!(!o.is_asking());
+        }
+    }
+    // A new snip closes right away, unless something was drawn on it.
+    let mut o = overlay(Mode::Rect);
+    drag(&mut o, (100.0, 100.0), (500.0, 400.0));
+    o.activate(Btn::Cancel);
+    assert!(matches!(o.take_outcome(), Some(Outcome::Cancel)));
+    o.annotations.push(mark());
+    o.activate(Btn::Cancel);
+    assert!(o.is_asking() && o.take_outcome().is_none());
+    o.key(Key::Enter);
+    let saved = o.take_outcome();
+    assert!(matches!(saved, Some(Outcome::Finish(Finish::SaveCopy, _))));
+}
+
+#[test]
+fn the_tools_of_the_edit_window_never_move() {
+    let places = |o: &Overlay| -> Vec<(Btn, RectF)> {
+        let bars = o.bars();
+        let slots = bars.iter().flat_map(|b| &b.slots);
+        slots.map(|s| (s.btn, s.rect)).collect()
+    };
+    // Different pictures, the same window.
+    let mut a = picture_window(353, 93);
+    let mut b = picture_window(60, 300);
+    assert_eq!(places(&a), places(&b));
+    // Nor when the picture is cropped.
+    b.sel.as_mut().unwrap().rect.h = 50.0;
+    assert_eq!(places(&a), places(&b));
+    // Everything fits next to each other, colours included.
+    a.key(Key::Char('p'));
+    let bars = a.bars();
+    assert!(bars.props.is_some());
+    let rects: Vec<RectF> = bars.iter().map(|b| b.rect).collect();
+    let at = a.picture.as_ref().unwrap().at;
+    for (i, r) in rects.iter().enumerate() {
+        assert!(r.x >= 0.0 && r.right() <= a.w as f32 && r.bottom() <= a.h as f32);
+        assert!(r.round().intersect(&at.round()).is_empty());
+        for other in &rects[i + 1..] {
+            assert!(r.round().intersect(&other.round()).is_empty());
+        }
+    }
+}
+
+#[test]
+fn the_selection_stays_on_the_edited_picture() {
+    // Shown smaller than it is, so its edges are between two pixels.
+    let mut o = picture_window(2559, 1300);
+    let at = o.picture.as_ref().unwrap().at;
+    assert!(at.w < 2559.0);
+    let size = |o: &Overlay| o.export().map(|i| (i.w, i.h)).unwrap();
+    let c = at.center();
+    assert_eq!(o.sel.as_ref().unwrap().rect, at);
+    o.pointer_moved(c.x, c.y);
+    assert_eq!(o.cursor_kind(), CursorKind::Default, "nowhere to move it");
+    drag(&mut o, (c.x, c.y), (c.x + 200.0, c.y + 90.0));
+    for key in [Key::Left, Key::Right, Key::Up, Key::Down] {
+        o.key(key);
+    }
+    assert_eq!(o.sel.as_ref().unwrap().rect, at);
+    assert_eq!(size(&o), (2559, 1300));
+    assert!(!o.has_changes());
+
+    // A crop moves, but not off the picture.
+    drag(&mut o, (at.right(), at.bottom()), (c.x, c.y));
+    let crop = o.sel.as_ref().unwrap().rect;
+    assert!(crop.w < at.w && crop.h < at.h);
+    drag(&mut o, (at.x + 50.0, at.y + 50.0), (5000.0, 5000.0));
+    let r = o.sel.as_ref().unwrap().rect;
+    assert!((r.right() - at.right()).abs() < 0.01 && (r.bottom() - at.bottom()).abs() < 0.01);
+    assert_eq!((r.w, r.h), (crop.w, crop.h));
+    // Nor can it be made bigger than the picture.
+    drag(&mut o, (r.x, r.y), (-300.0, 45.0));
+    let r = o.sel.as_ref().unwrap().rect;
+    assert!((r.w - at.w).abs() < 0.01 && (r.h - at.h).abs() < 0.01);
+    assert_eq!(size(&o), (2559, 1300));
+}
+
+#[test]
+fn closing_the_edit_window_asks_about_changes() {
+    // Nothing changed: it just closes.
+    let mut o = picture_window(353, 93);
+    o.request_close();
+    assert!(matches!(o.take_outcome(), Some(Outcome::Cancel)));
+
+    let mark = Annotation {
+        shape: Shape::Fill(RectF::new(300.0, 200.0, 10.0, 10.0)),
+        color: Color::rgb(9, 8, 7),
+        width: 0.0,
+    };
+    let press = |o: &mut Overlay, i: usize| {
+        let at = o.question_layout().1[i].0.center();
+        click(o, (at.x, at.y));
+        o.take_outcome()
+    };
+    let mut o = picture_window(353, 93);
+    o.checkpoint();
+    o.annotations.push(mark);
+    o.key(Key::Escape);
+    assert!(o.is_asking() && o.take_outcome().is_none());
+    // Other keys and clicks do nothing while it asks.
+    o.key(Key::Char('p'));
+    click(&mut o, (30.0, 300.0));
+    assert!(o.is_asking() && o.tool() == Tool::Select);
+    // Cancel goes back to the picture as it was.
+    assert!(press(&mut o, 0).is_none());
+    assert!(!o.is_asking() && o.annotation_count() == 1);
+    o.request_close();
+    assert!(matches!(press(&mut o, 1), Some(Outcome::Cancel)));
+    o.request_close();
+    let saved = press(&mut o, 2);
+    assert!(matches!(saved, Some(Outcome::Finish(Finish::SaveCopy, _))));
+    // Replacing is only offered for a file.
+    assert_eq!(o.question_layout().1.len(), 3);
+    o.set_replaceable(true);
+    o.request_close();
+    let saved = press(&mut o, 3);
+    assert!(matches!(saved, Some(Outcome::Finish(Finish::Save, _))));
+    // Undone: nothing to lose any more. A crop counts as a change.
+    o.undo();
+    assert!(!o.has_changes());
+    o.sel.as_mut().unwrap().rect.w -= 20.0;
+    assert!(o.has_changes());
+}
+
+/// `KRAB_PREVIEW=out cargo test --lib preview_small_picture -- --ignored`
+/// writes out-edit.png, out-edit-tools.png and out-edit-menu.png.
+#[test]
+#[ignore]
+fn preview_small_picture() {
+    let base = std::env::var("KRAB_PREVIEW").unwrap_or_else(|_| "preview".into());
+    let shoot = |o: &mut Overlay, name: &str| {
+        let (w, h) = (o.w, o.h);
+        let mut buf = vec![0u32; (w * h) as usize];
+        o.render(&mut buf, w, h);
+        let rgba = crate::gfx::argb_to_rgba(&buf);
+        let path = format!("{base}-{name}.png");
+        image::save_buffer(path, &rgba, w, h, image::ColorType::Rgba8).unwrap();
+    };
+    let mut o = picture_window(1200, 700);
+    let close = Pt::new(o.w as f32 - 20.0, 20.0);
+    o.pointer_moved(close.x, close.y);
+    shoot(&mut o, "edit");
+    o.pointer_moved(close.x - 32.0, close.y);
+    shoot(&mut o, "edit-hover");
+    let more = o.bars().top[0].slots[2].rect.center();
+    o.pointer_moved(more.x, more.y);
+    o.zoom_by(2.5, Pt::new(600.0, 300.0));
+    shoot(&mut o, "edit-more");
+    let mut o = picture_window(353, 93);
+    o.key(Key::Char('p'));
+    let pen = o.bars().main.unwrap().slots[1].rect.center();
+    o.pointer_moved(pen.x, pen.y);
+    shoot(&mut o, "edit-tools");
+    o.opts.frame = Some(o.opts.frame_colors);
+    o.set_replaceable(true);
+    o.request_close();
+    shoot(&mut o, "edit-ask");
+    let mut o = picture_window(353, 93);
+    let c = o.selection().unwrap().to_f().center();
+    o.pointer_moved(c.x, c.y);
+    o.pointer_button(Button::Right, true);
+    o.pointer_button(Button::Right, false);
+    shoot(&mut o, "edit-menu");
+}
+
+#[test]
+fn a_restored_snip_survives_the_window_settling() {
+    let mut o = overlay(Mode::Rect);
+    o.restore_edit(Edit {
+        monitor: 0,
+        rect: RectF::new(100.0, 100.0, 200.0, 80.0),
+        window: None,
+        lasso: None,
+        framed: false,
+        markup: Vec::new(),
+    });
+    let render = |o: &mut Overlay, w: u32, h: u32| {
+        o.render(&mut vec![0u32; (w * h) as usize], w, h);
+        o.selection()
+    };
+    assert_eq!(
+        render(&mut o, W / 2, H / 2),
+        Some(RectI::new(50, 50, 100, 40))
+    );
+    assert_eq!(render(&mut o, W, H), Some(RectI::new(100, 100, 200, 80)));
+}
+
+/// An icon of one colour per window.
+fn test_icon(id: u64) -> Option<WindowImage> {
+    (id != 3).then(|| WindowImage {
+        w: 4,
+        h: 4,
+        px: vec![0xFF00_0000 | id as u32; 16],
+    })
+}
+
+/// Window mode with `n` windows titled "app 1" and so on, side by side along
+/// the bottom, and one without a title on top.
+fn app_overlay(n: u64, kind: Kind) -> Overlay {
+    let mut wins = vec![WinInfo {
+        rect: RectI::new(0, 760, 1000, 40),
+        title: String::new(),
+        id: 99,
+    }];
+    wins.extend((1..=n).map(|id| WinInfo {
+        rect: RectI::new(id as i32 * 40, 500, 30, 100),
+        title: format!("app {id}"),
+        id,
+    }));
+    // Behind the first one.
+    wins.push(WinInfo {
+        rect: RectI::new(42, 510, 20, 50),
+        title: "behind".into(),
+        id: 50,
+    });
+    let opts = Options {
+        window_icon: Some(test_icon),
+        ..Options::default()
+    };
+    let shared = Shared {
+        mode: Mode::Window,
+        kind,
+        delay: 3,
+    };
+    Overlay::new(shot(), &wins, opts, shared)
+}
+
+fn listed(o: &Overlay) -> Vec<String> {
+    let list = o.bars().apps.expect("the list shows");
+    let title = |(i, _): &(usize, RectF)| o.apps[*i].title.clone();
+    list.rows.iter().map(title).collect()
+}
+
+#[test]
+fn a_window_is_picked_from_the_list() {
+    let mut o = app_overlay(3, Kind::Snip);
+    let mut want = vec!["app 1", "app 2", "app 3"];
+    if crate::platform::RENDERS_WINDOWS {
+        want.push("behind");
+    }
+    assert_eq!(listed(&o), want);
+    let row = o.bars().apps.unwrap().rows[1].1.center();
+    o.pointer_moved(row.x, row.y);
+    assert_eq!(o.hover_window, Some(RectI::new(80, 500, 30, 100)));
+    assert_eq!(o.cursor_kind(), CursorKind::Pointer);
+    click(&mut o, (row.x, row.y));
+    assert_eq!(o.selection(), Some(RectI::new(80, 500, 30, 100)));
+    assert!(o.bars().apps.is_none());
+}
+
+#[test]
+fn the_list_only_shows_in_window_mode() {
+    let mut o = app_overlay(2, Kind::Snip);
+    o.key(Key::Char('r'));
+    assert!(o.bars().apps.is_none());
+    o.key(Key::Char('w'));
+    assert!(o.bars().apps.is_some());
+    assert!(overlay(Mode::Window).bars().apps.is_none());
+    // A recording shows what covers a window, so hidden ones are left out.
+    assert_eq!(listed(&app_overlay(2, Kind::Record)), ["app 1", "app 2"]);
+}
+
+#[test]
+fn the_list_is_used_with_wheel_and_keys() {
+    let mut o = app_overlay(12, Kind::Record);
+    assert_eq!(listed(&o).len(), 8);
+    let at = o.bars().apps.unwrap().rows[0].1.center();
+    o.pointer_moved(at.x, at.y);
+    o.scroll(-3.0);
+    assert_eq!(listed(&o)[0], "app 4");
+    assert_eq!(o.apps[o.app_hover.unwrap()].title, "app 4");
+    o.scroll(-50.0);
+    assert_eq!(listed(&o)[7], "app 12");
+    o.scroll(50.0);
+    assert_eq!(listed(&o)[0], "app 1");
+
+    // Up from the first row goes to the last one and shows it.
+    o.key(Key::Up);
+    assert_eq!(listed(&o)[7], "app 12");
+    o.key(Key::Down);
+    o.key(Key::Down);
+    assert_eq!(listed(&o)[0], "app 1");
+    o.key(Key::Enter);
+    assert_eq!(o.selection(), Some(RectI::new(80, 500, 30, 100)));
+}
+
+#[test]
+fn icons_arrive_in_the_background() {
+    let mut o = app_overlay(3, Kind::Snip);
+    let mut buf = vec![0u32; (W * H) as usize];
+    o.render(&mut buf, W, H);
+    let end = Instant::now() + Duration::from_secs(5);
+    while matches!(o.icons, apps::Icons::Loading(_)) && Instant::now() < end {
+        assert!(o.next_wakeup().is_some());
+        o.tick();
+    }
+    o.render(&mut buf, W, H);
+    let r = o.bars().apps.unwrap().rows[1].1;
+    let (x, y) = (r.x as u32 + 16, r.center().y as u32);
+    assert_eq!(buf[(y * W + x) as usize], 0xFF00_0002);
+    let without: Vec<u64> = o
+        .apps
+        .iter()
+        .filter(|a| a.icon.is_none())
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(without, [3]);
 }
