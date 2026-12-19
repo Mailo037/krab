@@ -171,9 +171,16 @@ pub fn save(root: &Path, picture: &Path, p: Pending, limit: u64) -> Result<PathB
         Pixels::Same(_) => HashMap::new(),
     };
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+    // The name is the time, so two in one millisecond must not share it.
+    let (stamp, dir) = loop {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+        let dir = root.join(&stamp);
+        if !dir.exists() {
+            break (stamp, dir);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
     let tmp = root.join(format!("{PARTIAL}{stamp}"));
-    let dir = root.join(&stamp);
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let done = fill(&tmp, picture, p, rendered)
         .and_then(|()| std::fs::rename(&tmp, &dir).map_err(|e| e.to_string()));
