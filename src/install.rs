@@ -107,18 +107,154 @@ fn icon_png(size: u32) -> Vec<u8> {
     out
 }
 
+#[cfg(any(windows, test))]
+fn add_path_entry(current: &str, dir: &str) -> Option<String> {
+    let norm = |s: &str| s.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let target = norm(dir);
+    if target.is_empty() {
+        return None;
+    }
+    if current.split(';').any(|p| norm(p) == target) {
+        return None;
+    }
+    let trimmed = current.trim_end_matches(';');
+    if trimmed.is_empty() {
+        Some(dir.to_string())
+    } else {
+        Some(format!("{trimmed};{dir}"))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn remove_path_entry(current: &str, dir: &str) -> Option<String> {
+    let norm = |s: &str| s.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let target = norm(dir);
+    let mut kept = Vec::new();
+    let mut removed = false;
+    for part in current.split(';') {
+        if norm(part) == target {
+            removed = true;
+        } else if !part.is_empty() {
+            kept.push(part);
+        }
+    }
+    removed.then(|| kept.join(";"))
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
     use std::ffi::c_void;
     use windows_sys::Win32::System::Registry::{
-        RegDeleteTreeW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
+        RegCloseKey, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetKeyValueW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
+        REG_SZ,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
     };
 
     const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Krab";
+    const ENV_KEY: &str = "Environment";
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_user_path(hkey: HKEY) -> (String, u32) {
+        let name = wide("Path");
+        let mut kind: u32 = REG_EXPAND_SZ;
+        let mut bytes: u32 = 0;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if status != 0 || bytes < 2 {
+            return (String::new(), REG_EXPAND_SZ);
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                buf.as_mut_ptr() as *mut u8,
+                &mut bytes,
+            )
+        };
+        if status != 0 {
+            return (String::new(), REG_EXPAND_SZ);
+        }
+        let len = (bytes as usize / 2).min(buf.len());
+        let slice = &buf[..len];
+        let trimmed = slice
+            .iter()
+            .position(|&c| c == 0)
+            .map_or(slice, |n| &slice[..n]);
+        (String::from_utf16_lossy(trimmed), kind)
+    }
+
+    fn update_user_path(dir: &Path, add: bool) {
+        let env = wide(ENV_KEY);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                env.as_ptr(),
+                0,
+                KEY_READ | KEY_WRITE,
+                &mut hkey,
+            )
+        } != 0
+        {
+            return;
+        }
+        let (current, kind) = read_user_path(hkey);
+        let dir_s = dir.display().to_string();
+        let updated = if add {
+            add_path_entry(&current, &dir_s)
+        } else {
+            remove_path_entry(&current, &dir_s)
+        };
+        if let Some(next) = updated {
+            let name = wide("Path");
+            let val = wide(&next);
+            let reg_type = if kind == REG_SZ || kind == REG_EXPAND_SZ {
+                kind
+            } else {
+                REG_EXPAND_SZ
+            };
+            unsafe {
+                RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    reg_type,
+                    val.as_ptr() as *const u8,
+                    (val.len() * 2) as u32,
+                );
+            }
+            let env_lparam = wide("Environment");
+            unsafe {
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    0,
+                    env_lparam.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    1000,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        unsafe { RegCloseKey(hkey) };
     }
 
     pub fn installed_exe() -> Option<PathBuf> {
@@ -192,11 +328,15 @@ mod imp {
         set_dword("NoRepair", 1);
         let size_kb = std::fs::metadata(dst).map(|m| m.len() / 1024).unwrap_or(0);
         set_dword("EstimatedSize", size_kb as u32);
+        update_user_path(dir, true);
         Ok(())
     }
 
     pub fn refresh() {
         set_sz("DisplayVersion", env!("CARGO_PKG_VERSION"));
+        if let Some(dir) = installed_exe().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            update_user_path(&dir, true);
+        }
     }
 
     pub fn uninstall() -> Result<(), String> {
@@ -206,6 +346,9 @@ mod imp {
         let key = wide(UNINSTALL_KEY);
         unsafe {
             RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr());
+        }
+        if let Some(dir) = installed_exe().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            update_user_path(&dir, false);
         }
         // The running program cannot delete itself: a short-lived helper
         // removes the folder once this process has exited.
@@ -471,5 +614,23 @@ mod tests {
         copy_over(&src, &dst).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"newer");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_path_add_and_remove_are_idempotent() {
+        let dir = r"C:\Users\me\AppData\Local\Programs\Krab";
+        assert_eq!(add_path_entry("", dir).as_deref(), Some(dir));
+        let added = add_path_entry(r"C:\Tools;C:\Bin;", dir).unwrap();
+        assert_eq!(added, format!(r"C:\Tools;C:\Bin;{dir}"));
+        assert_eq!(add_path_entry(&added, dir), None);
+        assert_eq!(
+            add_path_entry(&added, r"c:\users\me\appdata\local\programs\krab\"),
+            None
+        );
+        assert_eq!(
+            remove_path_entry(&added, dir).as_deref(),
+            Some(r"C:\Tools;C:\Bin")
+        );
+        assert_eq!(remove_path_entry(r"C:\Tools", dir), None);
     }
 }

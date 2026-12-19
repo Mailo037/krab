@@ -212,7 +212,7 @@ pub fn save_as(img: &Image, cfg: &Config) -> Result<Option<PathBuf>, String> {
 /// simply set the clipboard and exit. A detached helper (`krab
 /// --hold-clipboard`) serves the data until something else is copied.
 #[cfg(target_os = "linux")]
-fn spawn_holder(kind: &str, payload: &[u8]) -> Result<(), String> {
+fn spawn_holder_child(kind: &str, payload: &[u8]) -> Result<std::process::Child, String> {
     let path = std::env::temp_dir().join(format!(
         "krab-clip-{}-{}",
         std::process::id(),
@@ -228,8 +228,12 @@ fn spawn_holder(kind: &str, payload: &[u8]) -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_holder(kind: &str, payload: &[u8]) -> Result<(), String> {
+    spawn_holder_child(kind, payload).map(|_| ())
 }
 
 /// Body of the `--hold-clipboard` helper process.
@@ -286,33 +290,64 @@ pub fn clipboard_busy() -> bool {
     CLIPBOARD_JOBS.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
+/// Handle for a clipboard image we placed there, used to clear the clipboard
+/// later only if it still holds that same image.
+#[derive(Clone)]
+pub struct ClipboardToken {
+    #[cfg(windows)]
+    seq: std::sync::Arc<std::sync::Mutex<u32>>,
+    #[cfg(target_os = "linux")]
+    holder: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    #[cfg(target_os = "macos")]
+    fingerprint: (usize, usize, [u8; 32]),
+}
+
 pub fn copy_image(img: &Image) -> Result<(), String> {
+    copy_image_tracked(img).map(|_| ())
+}
+
+pub fn copy_image_tracked(img: &Image) -> Result<ClipboardToken, String> {
     #[cfg(windows)]
     {
         use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
         // The bitmap is on the clipboard right away; the PNG many programs
         // prefer (it keeps transparency) follows once it is encoded.
         let seq = crate::platform::clipboard::set_image(img.w, img.h, &img.rgba)?;
+        let token = ClipboardToken {
+            seq: Arc::new(Mutex::new(seq)),
+        };
+        let tracked = token.seq.clone();
         let img = img.clone();
         CLIPBOARD_JOBS.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             if let Ok(png) = img.encode("png", 100) {
-                crate::platform::clipboard::add_png(&png, seq);
+                let mut guard = tracked.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard != 0 {
+                    if let Some(new_seq) = crate::platform::clipboard::add_png(&png, *guard) {
+                        *guard = new_seq;
+                    }
+                }
             }
             CLIPBOARD_JOBS.fetch_sub(1, Ordering::SeqCst);
         });
-        Ok(())
+        Ok(token)
     }
     #[cfg(target_os = "linux")]
     {
+        use std::sync::{Arc, Mutex};
         let mut raw = Vec::with_capacity(8 + img.rgba.len());
         raw.extend_from_slice(&img.w.to_le_bytes());
         raw.extend_from_slice(&img.h.to_le_bytes());
         raw.extend_from_slice(&img.rgba);
-        spawn_holder("rgba", &raw)
+        let child = spawn_holder_child("rgba", &raw)?;
+        Ok(ClipboardToken {
+            holder: Arc::new(Mutex::new(Some(child))),
+        })
     }
     #[cfg(target_os = "macos")]
     {
+        use sha2::{Digest, Sha256};
         arboard::Clipboard::new()
             .and_then(|mut cb| {
                 cb.set_image(arboard::ImageData {
@@ -321,7 +356,59 @@ pub fn copy_image(img: &Image) -> Result<(), String> {
                     bytes: Cow::Borrowed(&img.rgba),
                 })
             })
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let digest: [u8; 32] = Sha256::digest(&img.rgba).into();
+        Ok(ClipboardToken {
+            fingerprint: (img.w as usize, img.h as usize, digest),
+        })
+    }
+}
+
+/// Clear the system clipboard if it still contains the image represented by `token`.
+/// Returns `true` if the clipboard was cleared.
+pub fn clear_clipboard_if_unchanged(token: &ClipboardToken) -> bool {
+    #[cfg(windows)]
+    {
+        let mut guard = token.seq.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = *guard;
+        if seq == 0 {
+            return false;
+        }
+        let cleared = crate::platform::clipboard::clear_if_seq(seq);
+        *guard = 0;
+        cleared
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut guard = token.holder.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut child) = guard.take() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => false, // Another selection already replaced ours.
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use sha2::{Digest, Sha256};
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            return false;
+        };
+        let Ok(cur) = cb.get_image() else {
+            return false;
+        };
+        let (w, h, expected) = token.fingerprint;
+        if (cur.width, cur.height) != (w, h) {
+            return false;
+        }
+        let actual: [u8; 32] = Sha256::digest(cur.bytes.as_ref()).into();
+        actual == expected && cb.clear().is_ok()
     }
 }
 

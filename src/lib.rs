@@ -16,6 +16,7 @@ pub mod hotkey;
 pub mod hud;
 pub mod install;
 pub mod ipc;
+pub mod lifetime;
 pub mod ocr;
 pub mod output;
 pub mod overlay;

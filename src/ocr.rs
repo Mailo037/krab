@@ -168,17 +168,22 @@ pub fn translate_lines(img: &Image, language: &str) -> Result<Vec<Translation>, 
         .collect())
 }
 
-/// Try Google Translate first; if it rate-limits or fails, fall back to
-/// MyMemory so translation keeps working without an API key.
+/// Try Mozhi (Yandex neural MT, no API key), then Google Translate, then
+/// MyMemory as a last resort.
 fn translate_batch(lines: &[&str], language: &str) -> Result<Vec<String>, String> {
-    let google_err = match translate_google(&lines.join("\n"), language) {
+    let joined = lines.join("\n");
+
+    for base in MOZHI_INSTANCES {
+        if let Ok(answer) = translate_mozhi(base, &joined, language) {
+            if let Some(translated) = split_matching_lines(&answer, lines.len()) {
+                return Ok(translated);
+            }
+        }
+    }
+
+    let google_err = match translate_google(&joined, language) {
         Ok(answer) => {
-            let translated: Vec<String> = answer
-                .trim_end()
-                .split('\n')
-                .map(|s| s.to_string())
-                .collect();
-            if translated.len() == lines.len() {
+            if let Some(translated) = split_matching_lines(&answer, lines.len()) {
                 return Ok(translated);
             }
             "Google Translate mixed up the lines. Try a smaller area.".to_string()
@@ -188,11 +193,78 @@ fn translate_batch(lines: &[&str], language: &str) -> Result<Vec<String>, String
 
     translate_mymemory_lines(lines, language).map_err(|fallback_err| {
         if google_err.contains("rate-limited") {
-            format!("{google_err}; fallback also failed ({fallback_err})")
+            format!("Translation services are unavailable ({fallback_err})")
         } else {
             google_err
         }
     })
+}
+
+fn split_matching_lines(answer: &str, expected: usize) -> Option<Vec<String>> {
+    let translated: Vec<String> = answer
+        .trim_end()
+        .split('\n')
+        .map(|s| s.to_string())
+        .collect();
+    (translated.len() == expected).then_some(translated)
+}
+
+const MOZHI_INSTANCES: [&str; 2] = [
+    "https://mozhi.adminforge.de/api/translate",
+    "https://mozhi.aryak.me/api/translate",
+];
+
+fn mozhi_language(code: &str) -> &str {
+    match code {
+        "zh-CN" | "zh-TW" => "zh",
+        other => other,
+    }
+}
+
+fn translate_mozhi(endpoint: &str, text: &str, language: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = crate::update::curl()
+        .args([
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "12",
+            "--get",
+            "--data-binary",
+            "@-",
+            endpoint,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Translation needs curl: {e}"))?;
+    let body = format!(
+        "engine=yandex&from=auto&to={}&text={}",
+        crate::output::url_encode(mozhi_language(language)),
+        crate::output::url_encode(text)
+    );
+    let sent = child
+        .stdin
+        .take()
+        .ok_or("Could not talk to curl")?
+        .write_all(body.as_bytes());
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() || sent.is_err() {
+        return Err("Could not reach translation service".into());
+    }
+    parse_mozhi(&out.stdout)
+}
+
+fn parse_mozhi(answer: &[u8]) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(answer).map_err(|_| "Translation service gave no usable answer")?;
+    let text = value["translated-text"].as_str().unwrap_or("").to_string();
+    if text.is_empty() {
+        return Err("Translation service returned no text".into());
+    }
+    Ok(text)
 }
 
 fn translate_google(text: &str, language: &str) -> Result<String, String> {
@@ -258,29 +330,56 @@ fn chunk_lines<'a>(lines: &[&'a str], max_chars: usize) -> Vec<Vec<&'a str>> {
     chunks
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MyMemoryReply {
+    Translated(String),
+    /// MyMemory returns 403 "PLEASE SELECT TWO DISTINCT LANGUAGES" when
+    /// autodetect finds the text is already in the target language.
+    SameLanguage,
+}
+
 fn translate_mymemory_lines(lines: &[&str], language: &str) -> Result<Vec<String>, String> {
     let mut result = Vec::with_capacity(lines.len());
     for chunk in chunk_lines(lines, MYMEMORY_MAX_CHARS) {
-        let answer = translate_mymemory_text(&chunk.join("\n"), language)?;
-        let translated: Vec<String> = answer
-            .trim_end()
-            .split('\n')
-            .map(|s| s.to_string())
-            .collect();
-        if translated.len() == chunk.len() {
-            result.extend(translated);
-        } else if chunk.len() > 1 {
-            for &line in &chunk {
-                result.push(translate_mymemory_text(line, language)?);
+        match translate_mymemory_text(&chunk.join("\n"), language)? {
+            MyMemoryReply::Translated(answer) => {
+                let translated: Vec<String> = answer
+                    .trim_end()
+                    .split('\n')
+                    .map(|s| s.to_string())
+                    .collect();
+                if translated.len() == chunk.len() {
+                    result.extend(translated);
+                } else if chunk.len() > 1 {
+                    for &line in &chunk {
+                        result.push(translate_mymemory_single_line(line, language)?);
+                    }
+                } else {
+                    result.push(answer.replace('\n', " "));
+                }
             }
-        } else {
-            result.push(answer.replace('\n', " "));
+            MyMemoryReply::SameLanguage => {
+                if chunk.len() > 1 {
+                    for &line in &chunk {
+                        result.push(translate_mymemory_single_line(line, language)?);
+                    }
+                } else {
+                    result.push(chunk[0].to_string());
+                }
+            }
         }
     }
     Ok(result)
 }
 
-fn translate_mymemory_text(text: &str, language: &str) -> Result<String, String> {
+fn translate_mymemory_single_line(line: &str, language: &str) -> Result<String, String> {
+    match translate_mymemory_text(line, language)? {
+        MyMemoryReply::Translated(answer) => Ok(answer.replace('\n', " ")),
+        MyMemoryReply::SameLanguage => Ok(line.to_string()),
+    }
+}
+
+fn translate_mymemory_text(text: &str, language: &str) -> Result<MyMemoryReply, String> {
     if text.chars().count() <= MYMEMORY_MAX_CHARS {
         return translate_mymemory_request(text, language);
     }
@@ -295,7 +394,10 @@ fn translate_mymemory_text(text: &str, language: &str) -> Result<String, String>
             piece.chars().count() + 1 + word.chars().count()
         };
         if !piece.is_empty() && next_len > MYMEMORY_MAX_CHARS {
-            parts.push(translate_mymemory_request(&piece, language)?);
+            parts.push(match translate_mymemory_request(&piece, language)? {
+                MyMemoryReply::Translated(t) => t,
+                MyMemoryReply::SameLanguage => piece.clone(),
+            });
             piece.clear();
         }
         if !piece.is_empty() {
@@ -304,12 +406,15 @@ fn translate_mymemory_text(text: &str, language: &str) -> Result<String, String>
         piece.push_str(word);
     }
     if !piece.is_empty() {
-        parts.push(translate_mymemory_request(&piece, language)?);
+        parts.push(match translate_mymemory_request(&piece, language)? {
+            MyMemoryReply::Translated(t) => t,
+            MyMemoryReply::SameLanguage => piece,
+        });
     }
-    Ok(parts.join(" "))
+    Ok(MyMemoryReply::Translated(parts.join(" ")))
 }
 
-fn translate_mymemory_request(text: &str, language: &str) -> Result<String, String> {
+fn translate_mymemory_request(text: &str, language: &str) -> Result<MyMemoryReply, String> {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = crate::update::curl()
@@ -360,7 +465,7 @@ fn parse_translation(answer: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
-fn parse_mymemory(answer: &[u8]) -> Result<String, String> {
+fn parse_mymemory(answer: &[u8]) -> Result<MyMemoryReply, String> {
     let value: serde_json::Value =
         serde_json::from_slice(answer).map_err(|_| "MyMemory gave no usable answer")?;
     if value["quotaFinished"].as_bool() == Some(true) {
@@ -370,6 +475,18 @@ fn parse_mymemory(answer: &[u8]) -> Result<String, String> {
         || value["responseStatus"].as_str() == Some("200");
     if !status_ok {
         let details = value["responseDetails"].as_str().unwrap_or("").trim();
+        let translated = value["responseData"]["translatedText"]
+            .as_str()
+            .unwrap_or("");
+        if details
+            .to_ascii_uppercase()
+            .contains("TWO DISTINCT LANGUAGES")
+            || translated
+                .to_ascii_uppercase()
+                .contains("TWO DISTINCT LANGUAGES")
+        {
+            return Ok(MyMemoryReply::SameLanguage);
+        }
         return Err(if details.is_empty() {
             "MyMemory rejected the translation request".into()
         } else {
@@ -383,7 +500,7 @@ fn parse_mymemory(answer: &[u8]) -> Result<String, String> {
     if text.is_empty() {
         return Err("MyMemory returned no text".into());
     }
-    Ok(text)
+    Ok(MyMemoryReply::Translated(text))
 }
 
 /// OCR engines do much better on large glyphs; screen text is small.
@@ -520,9 +637,33 @@ mod tests {
     }
 
     #[test]
+    fn mozhi_responses_are_parsed_and_chinese_codes_mapped() {
+        let ok =
+            r#"{"engine":"yandex","detected":"de","translated-text":"Hello World\nGood morning"}"#;
+        assert_eq!(
+            parse_mozhi(ok.as_bytes()).unwrap(),
+            "Hello World\nGood morning"
+        );
+        assert!(parse_mozhi(br#"{"translated-text":""}"#).is_err());
+        assert!(parse_mozhi(b"request failed with status code: 429").is_err());
+        assert_eq!(mozhi_language("zh-CN"), "zh");
+        assert_eq!(mozhi_language("zh-TW"), "zh");
+        assert_eq!(mozhi_language("en"), "en");
+    }
+
+    #[test]
     fn mymemory_responses_are_parsed_and_errors_rejected() {
         let ok = r#"{"responseData":{"translatedText":"Hallo Welt"},"quotaFinished":false,"responseStatus":200}"#;
-        assert_eq!(parse_mymemory(ok.as_bytes()).unwrap(), "Hallo Welt");
+        assert_eq!(
+            parse_mymemory(ok.as_bytes()).unwrap(),
+            MyMemoryReply::Translated("Hallo Welt".into())
+        );
+
+        let same_lang = r#"{"responseData":{"translatedText":"PLEASE SELECT TWO DISTINCT LANGUAGES"},"responseDetails":"PLEASE SELECT TWO DISTINCT LANGUAGES","responseStatus":"403"}"#;
+        assert_eq!(
+            parse_mymemory(same_lang.as_bytes()).unwrap(),
+            MyMemoryReply::SameLanguage
+        );
 
         let quota = r#"{"responseData":{"translatedText":"MYMEMORY WARNING"},"quotaFinished":true,"responseStatus":429}"#;
         assert!(parse_mymemory(quota.as_bytes()).is_err());

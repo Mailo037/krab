@@ -13,6 +13,7 @@ pub enum Slot {
     Snip,
     SnipAlt,
     Active,
+    TimedSnip,
     Record,
     Text,
     Draw,
@@ -21,7 +22,7 @@ pub enum Slot {
 }
 
 /// How many shortcuts Krab offers.
-pub const SLOTS: usize = 8;
+pub const SLOTS: usize = 9;
 
 /// The registration result of every slot, in [`Slot::ALL`] order.
 pub type Statuses = [Status; SLOTS];
@@ -31,6 +32,7 @@ impl Slot {
         Slot::Snip,
         Slot::SnipAlt,
         Slot::Active,
+        Slot::TimedSnip,
         Slot::Record,
         Slot::Text,
         Slot::Draw,
@@ -43,6 +45,7 @@ impl Slot {
             Slot::Snip => "New snip",
             Slot::SnipAlt => "New snip (second shortcut)",
             Slot::Active => "Snip the active window",
+            Slot::TimedSnip => "Timed snip (auto-delete)",
             Slot::Record => "Record screen",
             Slot::Text => "Copy text from screen",
             Slot::Draw => "Draw on the screen",
@@ -56,6 +59,7 @@ impl Slot {
             Slot::Snip => &cfg.hotkey,
             Slot::SnipAlt => &cfg.hotkey_alt,
             Slot::Active => &cfg.hotkey_active,
+            Slot::TimedSnip => &cfg.hotkey_timed,
             Slot::Record => &cfg.hotkey_record,
             Slot::Text => &cfg.hotkey_text,
             Slot::Draw => &cfg.hotkey_draw,
@@ -69,6 +73,7 @@ impl Slot {
             Slot::Snip => cfg.hotkey = spec,
             Slot::SnipAlt => cfg.hotkey_alt = spec,
             Slot::Active => cfg.hotkey_active = spec,
+            Slot::TimedSnip => cfg.hotkey_timed = spec,
             Slot::Record => cfg.hotkey_record = spec,
             Slot::Text => cfg.hotkey_text = spec,
             Slot::Draw => cfg.hotkey_draw = spec,

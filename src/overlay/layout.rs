@@ -71,6 +71,7 @@ const MODE_BAR: &[Option<Btn>] = &[
     Some(Btn::Mode(Mode::Fullscreen)),
     None,
     Some(Btn::Delay),
+    Some(Btn::Lifetime),
     None,
     Some(Btn::Cancel),
 ];
@@ -83,6 +84,7 @@ const TOOL_BAR: &[Option<Btn>] = &[
     Some(Btn::Undo),
     Some(Btn::Redo),
     None,
+    Some(Btn::Lifetime),
     Some(Btn::More),
     None,
     Some(Btn::Copy),
@@ -150,6 +152,7 @@ const RECORD_BAR_MP4: &[Option<Btn>] = &[
     None,
     Some(Btn::RecordFormat),
     Some(Btn::RecordAudio),
+    Some(Btn::Lifetime),
     None,
     Some(Btn::Record),
     None,
@@ -163,6 +166,7 @@ const RECORD_BAR_GIF: &[Option<Btn>] = &[
     Some(Btn::Redo),
     None,
     Some(Btn::RecordFormat),
+    Some(Btn::Lifetime),
     None,
     Some(Btn::Record),
     None,
@@ -210,6 +214,7 @@ impl Overlay {
             Btn::Mode(Mode::Window) => Icon::ModeWindow,
             Btn::Mode(Mode::Fullscreen) => Icon::ModeFull,
             Btn::Delay => Icon::Timer,
+            Btn::Lifetime => Icon::Hourglass,
             Btn::Cancel => Icon::Close,
             Btn::Tool(t) => match t {
                 Tool::Select => Icon::Pointer,
@@ -253,6 +258,7 @@ impl Overlay {
     pub(super) fn btn_label(&self, btn: Btn) -> Option<String> {
         match btn {
             Btn::Delay => Some(format!("{}s", self.ui.delay)),
+            Btn::Lifetime => self.ui.lifetime.map(crate::lifetime::format_short),
             Btn::RecordFormat => Some(
                 match self.opts.record_format {
                     crate::record::Format::Mp4 => "MP4",
@@ -284,6 +290,13 @@ impl Overlay {
             Btn::Mode(Mode::Window) => "Window   W".into(),
             Btn::Mode(Mode::Fullscreen) => "Full screen   M".into(),
             Btn::Delay => format!("Snip in {} s", self.ui.delay),
+            Btn::Lifetime => match self.ui.lifetime {
+                Some(secs) => format!(
+                    "Auto-delete after {}   Ctrl+L",
+                    crate::lifetime::format_long(secs)
+                ),
+                None => "Auto-delete timer   Ctrl+L".into(),
+            },
             Btn::Cancel => "Close   Esc".into(),
             Btn::Tool(t) => match t {
                 Tool::Select => "Select, move, resize   V",
@@ -340,7 +353,7 @@ impl Overlay {
     /// tooltip next to the keys: turning the wheel, a right click.
     pub(super) fn btn_mouse(&self, btn: Btn) -> &'static [Icon] {
         match btn {
-            Btn::Delay => &[Icon::MouseWheel, Icon::MouseRight],
+            Btn::Delay | Btn::Lifetime => &[Icon::MouseWheel, Icon::MouseRight],
             Btn::RecordFormat | Btn::RecordAudio => &[Icon::MouseWheel],
             // The wheel changes the width anywhere on the selection.
             Btn::Width(_) => &[Icon::MouseWheel],
@@ -364,6 +377,12 @@ impl Overlay {
                 };
                 theme::BTN * s + text::ui().measure(&label, theme::FONT * s) + pad * s
             }
+            Btn::Lifetime => match self.btn_label(btn) {
+                Some(label) => {
+                    theme::BTN * s + text::ui().measure(&label, theme::FONT * s) + 6.0 * s
+                }
+                None => theme::BTN * s,
+            },
             _ => theme::BTN * s,
         }
     }

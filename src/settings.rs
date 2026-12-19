@@ -117,6 +117,9 @@ enum Toggle {
     RestartOnCrash,
     HideFromCapture,
     FullCaptures,
+    LifetimeDefault,
+    LifetimeDeleteFile,
+    LifetimeClearClipboard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +142,10 @@ enum Hit {
     Clear(Slot),
     Toggle(Toggle),
     Choice(Choice, usize),
+    /// Quick preset for the default lifetime (in seconds).
+    LifetimePreset(u32),
+    /// Editable custom lifetime field.
+    LifetimeInput,
     /// A spot in the notification position picker (index into `ToastPos::ALL`).
     ToastPos(usize),
     ChangeFolder,
@@ -286,6 +293,9 @@ impl Toggle {
             Toggle::RestartOnCrash => "Restart automatically after a crash",
             Toggle::HideFromCapture => "Hide Krab from screen capture",
             Toggle::FullCaptures => "Full captures",
+            Toggle::LifetimeDefault => "Auto-delete every snip by default",
+            Toggle::LifetimeDeleteFile => "Delete saved file when expired",
+            Toggle::LifetimeClearClipboard => "Remove from clipboard when expired",
         }
     }
 }
@@ -296,6 +306,8 @@ enum Row {
     WindowsSnipping,
     Choice(Choice, &'static str),
     Toggle(Toggle),
+    /// Default lifetime duration (presets + editable custom input).
+    Lifetime,
     Folder,
     /// Where notifications appear: a small screen with six spots.
     ToastPosition,
@@ -333,9 +345,18 @@ impl Row {
                     Toggle::HideFromCapture => {
                         "recording screen share screenshot privacy invisible overlay pin toast settings"
                     }
+                    Toggle::LifetimeDefault => "timed temporary lifetime expire timer seconds",
+                    Toggle::LifetimeDeleteFile => "timed temporary lifetime expire remove disk",
+                    Toggle::LifetimeClearClipboard => {
+                        "timed temporary lifetime expire remove paste"
+                    }
                     _ => "",
                 };
                 format!("{} {more}", t.label())
+            }
+            Row::Lifetime => {
+                "default lifetime duration timer seconds minutes auto delete temporary expire"
+                    .into()
             }
             Row::Folder => "save to folder location path".into(),
             Row::ToastPosition => "position corner".into(),
@@ -426,6 +447,11 @@ pub struct Settings {
     /// What is typed into the search field, and whether keys go there.
     query: String,
     typing: bool,
+    /// Editing the custom default lifetime input field.
+    editing_lifetime: bool,
+    lifetime_buf: String,
+    /// First typed character replaces the pre-filled value.
+    lifetime_fresh: bool,
     captures: Captures,
 }
 
@@ -460,6 +486,9 @@ impl Settings {
             nav: SHORTCUTS,
             query: String::new(),
             typing: false,
+            editing_lifetime: false,
+            lifetime_buf: String::new(),
+            lifetime_fresh: false,
             captures: Captures::default(),
         }
     }
@@ -469,6 +498,8 @@ impl Settings {
         self.nav = page;
         self.query.clear();
         self.typing = false;
+        self.editing_lifetime = false;
+        self.lifetime_buf.clear();
         self.close_popup();
         self.close_parts();
         self.page_scroll.pos = 0.0;
@@ -502,6 +533,7 @@ impl Settings {
                 Row::Shortcut(Slot::Snip),
                 Row::Shortcut(Slot::SnipAlt),
                 Row::Shortcut(Slot::Active),
+                Row::Shortcut(Slot::TimedSnip),
             ],
             vec![Row::Shortcut(Slot::Record), Row::Shortcut(Slot::Text)],
         ];
@@ -514,7 +546,7 @@ impl Settings {
             .iter()
             .any(|s| s.get(&self.cfg).eq_ignore_ascii_case("PrintScreen"));
         if self.windows_snipping && uses_print {
-            shortcuts.push(vec![Row::WindowsSnipping]);
+            shortcuts.insert(0, vec![Row::WindowsSnipping]);
         }
         let mut live = vec![Row::Toggle(Toggle::Loupe)];
         if crate::platform::RENDERS_WINDOWS {
@@ -571,6 +603,17 @@ impl Settings {
                     ],
                 ],
             ),
+            (
+                "Auto-delete",
+                Icon::Hourglass,
+                vec![
+                    vec![Row::Lifetime, Row::Toggle(Toggle::LifetimeDefault)],
+                    vec![
+                        Row::Toggle(Toggle::LifetimeDeleteFile),
+                        Row::Toggle(Toggle::LifetimeClearClipboard),
+                    ],
+                ],
+            ),
             ("Recording", Icon::Video, {
                 let mut format = vec![Row::Choice(Choice::RecordFormat, "Format")];
                 if self.cfg.record_format != "gif" {
@@ -620,6 +663,9 @@ impl Settings {
             Toggle::History => c.history,
             Toggle::RecordCursor => c.record_cursor,
             Toggle::RecordClicks => c.record_clicks,
+            Toggle::LifetimeDefault => c.lifetime_default,
+            Toggle::LifetimeDeleteFile => c.lifetime_delete_file,
+            Toggle::LifetimeClearClipboard => c.lifetime_clear_clipboard,
         }
     }
 
@@ -745,14 +791,48 @@ impl Settings {
         (bar && self.hover().is_none()).then_some(Action::DragWindow)
     }
 
-    /// Whether keys go to a search field.
+    /// Whether keys go to a text field.
     pub fn is_typing(&self) -> bool {
-        self.typing || self.is_finding()
+        self.typing || self.editing_lifetime || self.is_finding()
     }
 
-    /// Typed text: it goes into the search, wherever the window is.
+    fn commit_lifetime(&mut self) -> Option<Action> {
+        self.editing_lifetime = false;
+        self.lifetime_fresh = false;
+        let parsed = crate::lifetime::parse_positive(&self.lifetime_buf);
+        self.lifetime_buf.clear();
+        self.dirty = true;
+        if let Some(secs) = parsed {
+            if secs != self.cfg.lifetime_seconds {
+                self.cfg.lifetime_seconds = secs;
+                return Some(Action::Save);
+            }
+        }
+        None
+    }
+
+    /// Typed text: goes into the active field, or into search.
     pub fn text_input(&mut self, text: &str) {
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if self.editing_lifetime {
+            let valid: String = text
+                .chars()
+                .filter(|c| c.is_ascii_digit() || matches!(c.to_ascii_lowercase(), 's' | 'm' | 'h'))
+                .collect();
+            if !valid.is_empty() {
+                if self.lifetime_fresh {
+                    self.lifetime_buf.clear();
+                    self.lifetime_fresh = false;
+                }
+                for ch in valid.chars() {
+                    if self.lifetime_buf.len() < 10 {
+                        self.lifetime_buf.push(ch);
+                    }
+                }
+                self.dirty = true;
+            }
+            return;
+        }
         if self.is_finding() && !text.is_empty() {
             return self.find_input(&text);
         }
@@ -771,6 +851,13 @@ impl Settings {
     /// Escape: close what is open on top or go back one step. False when
     /// there is nothing left to close but the window.
     pub fn step_back(&mut self) -> bool {
+        if self.editing_lifetime {
+            self.editing_lifetime = false;
+            self.lifetime_fresh = false;
+            self.lifetime_buf.clear();
+            self.dirty = true;
+            return true;
+        }
         if self.close_popup() {
             return true;
         }
@@ -812,6 +899,11 @@ impl Settings {
             out.push(Action::ResumeHotkeys);
         }
         self.clear_notice();
+        if self.editing_lifetime && hit != Some(Hit::LifetimeInput) {
+            if let Some(a) = self.commit_lifetime() {
+                out.push(a);
+            }
+        }
         if self.typing && hit != Some(Hit::Search) {
             self.typing = false;
             self.dirty = true;
@@ -861,6 +953,9 @@ impl Settings {
                     Toggle::History => &mut c.history,
                     Toggle::RecordCursor => &mut c.record_cursor,
                     Toggle::RecordClicks => &mut c.record_clicks,
+                    Toggle::LifetimeDefault => &mut c.lifetime_default,
+                    Toggle::LifetimeDeleteFile => &mut c.lifetime_delete_file,
+                    Toggle::LifetimeClearClipboard => &mut c.lifetime_clear_clipboard,
                     Toggle::Autostart => unreachable!(),
                 };
                 *v = !*v;
@@ -870,6 +965,17 @@ impl Settings {
                 }
             }
             Hit::Choice(choice, i) => out.extend(self.choose(choice, i)),
+            Hit::LifetimePreset(secs) => {
+                if self.cfg.lifetime_seconds != secs {
+                    self.cfg.lifetime_seconds = secs;
+                    out.push(Action::Save);
+                }
+            }
+            Hit::LifetimeInput => {
+                self.editing_lifetime = true;
+                self.lifetime_buf = self.cfg.lifetime_seconds.to_string();
+                self.lifetime_fresh = true;
+            }
             Hit::Options(choice) => {
                 let under = self.hits.iter().find(|(_, h)| *h == hit);
                 let under = under.map(|(r, _)| *r).unwrap_or_default();
@@ -926,6 +1032,27 @@ impl Settings {
             let ctrl = (mods.ctrl && !mods.alt) || mods.meta;
             if code == KeyCode::F11 {
                 return vec![Action::ToggleFullscreen];
+            }
+            if self.editing_lifetime {
+                match code {
+                    KeyCode::Enter | KeyCode::NumpadEnter => {
+                        return self.commit_lifetime().into_iter().collect();
+                    }
+                    KeyCode::Escape => {
+                        self.step_back();
+                    }
+                    KeyCode::Backspace => {
+                        if ctrl {
+                            self.lifetime_buf.clear();
+                        } else {
+                            self.lifetime_buf.pop();
+                        }
+                        self.lifetime_fresh = false;
+                        self.dirty = true;
+                    }
+                    _ => {}
+                }
+                return Vec::new();
             }
             if self.captures.popup.is_some() {
                 return self.popup_key(code, ctrl);
@@ -1392,6 +1519,81 @@ impl Settings {
                     );
                 }
             }
+            Row::Lifetime => {
+                if self.editing_lifetime {
+                    p.text("Default lifetime", lx, cy - 3.0, 13.5, theme::TEXT);
+                    p.text(
+                        "Type seconds (e.g. 45, 2m), Enter to save",
+                        lx,
+                        cy + 15.0,
+                        11.5,
+                        theme::TEXT_DIM,
+                    );
+                } else {
+                    p.text("Default lifetime", lx, cy + 5.0, 13.5, theme::TEXT);
+                }
+                let input_w = 72.0;
+                let input = RectF::new(right - input_w, cy - 16.0, input_w, 32.0);
+                let is_custom =
+                    !crate::lifetime::SETTINGS_PRESETS.contains(&self.cfg.lifetime_seconds);
+                if self.editing_lifetime {
+                    p.c.fill_rrect(p.r(input), input.h / 2.0 * p.s, theme::ACCENT.alpha(0.22));
+                    let label = if self.lifetime_buf.is_empty() {
+                        "...".to_string()
+                    } else {
+                        format!("{}|", self.lifetime_buf)
+                    };
+                    p.centered(&label, input, 12.5, theme::TEXT);
+                } else {
+                    let fill = if is_custom {
+                        SELECTED
+                    } else if p.hover == Some(Hit::LifetimeInput) {
+                        CONTROL_HOVER
+                    } else {
+                        CONTROL
+                    };
+                    p.c.fill_rrect(p.r(input), input.h / 2.0 * p.s, fill);
+                    let label = crate::lifetime::format_short(self.cfg.lifetime_seconds);
+                    p.centered(
+                        &label,
+                        input,
+                        12.5,
+                        if is_custom { Color::WHITE } else { theme::TEXT },
+                    );
+                }
+                hits.push((input, Hit::LifetimeInput));
+
+                if !self.editing_lifetime {
+                    let face = text::ui();
+                    let em = 12.5;
+                    let presets = crate::lifetime::SETTINGS_PRESETS;
+                    let labels: Vec<String> = presets
+                        .iter()
+                        .map(|&s| crate::lifetime::format_short(s))
+                        .collect();
+                    let widths: Vec<f32> = labels
+                        .iter()
+                        .map(|l| face.measure(l, em * p.s) / p.s + 20.0)
+                        .collect();
+                    let total: f32 = widths.iter().sum::<f32>() + 6.0;
+                    let seg = RectF::new(input.x - 8.0 - total, cy - 16.0, total, 32.0);
+                    p.c.fill_rrect(p.r(seg), seg.h / 2.0 * p.s, CONTROL);
+                    let mut sx = seg.x + 3.0;
+                    for ((&secs, l), w) in presets.iter().zip(&labels).zip(&widths) {
+                        let cell = RectF::new(sx, seg.y + 3.0, *w, 26.0);
+                        let hit = Hit::LifetimePreset(secs);
+                        let on = self.cfg.lifetime_seconds == secs;
+                        if on {
+                            p.c.fill_rrect(p.r(cell), cell.h / 2.0 * p.s, SELECTED);
+                        } else if p.hover == Some(hit) {
+                            p.c.fill_rrect(p.r(cell), cell.h / 2.0 * p.s, CONTROL);
+                        }
+                        p.centered(l, cell, em, if on { Color::WHITE } else { theme::TEXT });
+                        hits.push((cell, hit));
+                        sx += w;
+                    }
+                }
+            }
             Row::Folder => {
                 p.text("Save to", lx, cy - 3.0, 13.5, theme::TEXT);
                 let b = p.button("Change...", right, cy, Hit::ChangeFolder);
@@ -1602,6 +1804,7 @@ mod tests {
                 Status::Off,
                 Status::Off,
                 Status::Off,
+                Status::Off,
             ],
             false,
             false,
@@ -1783,7 +1986,7 @@ mod tests {
         s.show(3);
         small_frame(&mut s);
         let history = Hit::Toggle(Toggle::History);
-        let app = Hit::Nav(6);
+        let app = Hit::Nav(7);
         let seen = |s: &Settings, hit| s.hits.iter().any(|(r, h)| *h == hit && r.h >= 30.0);
         assert!(!seen(&s, history) && !seen(&s, app));
         // Nothing can be clicked outside the panel.
@@ -1826,7 +2029,7 @@ mod tests {
         assert!(s.cfg.settings_rail);
         assert_eq!(s.side(), RAIL);
         frame(&mut s);
-        assert!(s.hits.iter().any(|(_, h)| *h == Hit::Nav(6)));
+        assert!(s.hits.iter().any(|(_, h)| *h == Hit::Nav(7)));
         let ctrl = Mods {
             ctrl: true,
             ..Mods::default()
@@ -1908,7 +2111,7 @@ mod tests {
         s.step_back();
         let hits = typed(&mut s, "recording pointer");
         assert!(hits.contains(&Hit::Toggle(Toggle::RecordCursor)));
-        assert_eq!(typed(&mut s, "xyz").len(), 9, "only search and navigation");
+        assert_eq!(typed(&mut s, "xyz").len(), 10, "only search and navigation");
         for _ in 0..3 {
             s.key(KeyCode::Backspace, Mods::default());
         }
@@ -1992,8 +2195,8 @@ mod tests {
     #[test]
     fn the_navigation_opens_a_page() {
         let mut s = settings();
-        click_on(&mut s, Hit::Nav(4));
-        assert_eq!(s.nav, 4);
+        click_on(&mut s, Hit::Nav(5));
+        assert_eq!(s.nav, 5);
         frame(&mut s);
         assert!(s
             .hits
@@ -2048,5 +2251,55 @@ mod tests {
         );
         s.cfg.hotkey = "Alt+Shift+A".into();
         assert!(find(&mut s, Hit::DisableWinSnip).is_none());
+    }
+
+    #[test]
+    fn lifetime_presets_custom_input_and_toggles_update_config() {
+        let mut s = settings();
+        assert_eq!(s.cfg.lifetime_seconds, 30);
+        assert!(!s.cfg.lifetime_default);
+        assert!(s.cfg.lifetime_delete_file);
+        assert!(s.cfg.lifetime_clear_clipboard);
+
+        // Quick preset button.
+        assert_eq!(
+            click_on(&mut s, Hit::LifetimePreset(60)),
+            vec![Action::Save]
+        );
+        assert_eq!(s.cfg.lifetime_seconds, 60);
+
+        // Custom typed value (e.g. "45" + Enter).
+        assert!(click_on(&mut s, Hit::LifetimeInput).is_empty());
+        assert!(s.is_typing());
+        s.text_input("4");
+        s.text_input("5");
+        assert_eq!(s.key(KeyCode::Enter, Mods::default()), vec![Action::Save]);
+        assert!(!s.is_typing());
+        assert_eq!(s.cfg.lifetime_seconds, 45);
+
+        // Escape cancels without changing the saved value.
+        click_on(&mut s, Hit::LifetimeInput);
+        s.text_input("9");
+        s.text_input("9");
+        assert!(s.step_back());
+        assert!(!s.is_typing());
+        assert_eq!(s.cfg.lifetime_seconds, 45);
+
+        // Independent toggles for file deletion, clipboard clearing and default mode.
+        assert_eq!(
+            click_on(&mut s, Hit::Toggle(Toggle::LifetimeDefault)),
+            vec![Action::Save]
+        );
+        assert!(s.cfg.lifetime_default);
+        assert_eq!(
+            click_on(&mut s, Hit::Toggle(Toggle::LifetimeDeleteFile)),
+            vec![Action::Save]
+        );
+        assert!(!s.cfg.lifetime_delete_file);
+        assert_eq!(
+            click_on(&mut s, Hit::Toggle(Toggle::LifetimeClearClipboard)),
+            vec![Action::Save]
+        );
+        assert!(!s.cfg.lifetime_clear_clipboard);
     }
 }

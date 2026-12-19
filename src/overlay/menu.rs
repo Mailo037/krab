@@ -31,6 +31,8 @@ pub enum Item {
     Cancel,
     /// Wait this many seconds before snipping (the delay button's choices).
     Delay(u32),
+    /// Auto-delete lifetime in seconds (`None` = keep permanently).
+    Lifetime(Option<u32>),
     /// Sound to include in an MP4 recording.
     RecordAudio(crate::audio::Source),
     /// The markup object that was right-clicked.
@@ -47,6 +49,14 @@ pub enum Item {
 /// The waits the delay button offers.
 pub(super) const DELAY_STEPS: [u32; 5] = [1, 3, 5, 10, 15];
 
+/// Text field shown at the top of a menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MenuInput {
+    None,
+    Languages,
+    Lifetime,
+}
+
 pub(super) struct Menu {
     /// Where it was opened (local pixels).
     pub at: Pt,
@@ -60,14 +70,23 @@ pub(super) struct Menu {
     pub anchor: Option<RectF>,
     /// Counts the menus opened, so a menu that replaces another fades in too.
     pub serial: u64,
-    pub searchable: bool,
+    pub input: MenuInput,
     pub search: String,
 }
 
 impl Menu {
+    pub fn has_input(&self) -> bool {
+        self.input != MenuInput::None
+    }
+
     /// The choices of the delay button.
     pub fn is_delay(&self) -> bool {
         self.items.iter().any(|i| matches!(i, Some(Item::Delay(_))))
+    }
+
+    /// The choices of the lifetime button.
+    pub fn is_lifetime(&self) -> bool {
+        self.input == MenuInput::Lifetime
     }
 
     /// The choices of the recording sound button.
@@ -97,6 +116,38 @@ pub(super) fn language_items(query: &str, current: &str) -> Vec<Option<Item>> {
         .take(LANGUAGES_SHOWN)
         .map(|(code, name)| Some(Item::TranslateTo(code, name)))
         .collect()
+}
+
+/// The lifetime menu entries for `query`: when typing a custom duration,
+/// offers that exact duration on top; otherwise lists Off + presets.
+pub(super) fn lifetime_items(
+    query: &str,
+    current: Option<u32>,
+    default_secs: u32,
+) -> Vec<Option<Item>> {
+    let q = query.trim();
+    if !q.is_empty() {
+        return match crate::lifetime::parse_duration(q) {
+            Some(0) => vec![Some(Item::Lifetime(None))],
+            Some(secs) => vec![Some(Item::Lifetime(Some(secs)))],
+            None => Vec::new(),
+        };
+    }
+    let mut presets = crate::lifetime::PRESETS.to_vec();
+    if !presets.contains(&default_secs) {
+        presets.push(default_secs);
+    }
+    if let Some(c) = current {
+        if !presets.contains(&c) {
+            presets.push(c);
+        }
+    }
+    presets.sort_unstable();
+    let mut items = Vec::with_capacity(presets.len() + 2);
+    items.push(Some(Item::Lifetime(None)));
+    items.push(None);
+    items.extend(presets.into_iter().map(|n| Some(Item::Lifetime(Some(n)))));
+    items
 }
 
 impl Overlay {
@@ -186,7 +237,7 @@ impl Overlay {
             window,
             anchor: None,
             serial: 0,
-            searchable: false,
+            input: MenuInput::None,
             search: String::new(),
         });
     }
@@ -224,6 +275,14 @@ impl Overlay {
         self.show_menu(Self::button_menu(anchor, items));
     }
 
+    /// The lifetime picker (presets + custom seconds input), opened off `anchor`.
+    pub(super) fn open_lifetime_menu(&mut self, anchor: RectF) {
+        let items = lifetime_items("", self.ui.lifetime, self.opts.lifetime_default_secs);
+        let mut menu = Self::button_menu(anchor, items);
+        menu.input = MenuInput::Lifetime;
+        self.show_menu(menu);
+    }
+
     /// The sound sources to choose from, opened off the sound button at `anchor`.
     pub(super) fn open_audio_menu(&mut self, anchor: RectF) {
         use crate::audio::Source;
@@ -243,7 +302,7 @@ impl Overlay {
             window: None,
             anchor: Some(anchor),
             serial: 0,
-            searchable: false,
+            input: MenuInput::None,
             search: String::new(),
         }
     }
@@ -278,6 +337,18 @@ impl Overlay {
                 } else {
                     self.open_delay_menu(r);
                 }
+            }
+            Some((super::Btn::Lifetime, _)) => {
+                self.menu = None;
+                self.ui.lifetime = match self.ui.lifetime {
+                    Some(_) => None,
+                    None => Some(self.opts.lifetime_default_secs),
+                };
+                self.flash(match self.ui.lifetime {
+                    Some(n) => format!("Auto-delete after {}", crate::lifetime::format_long(n)),
+                    None => "Auto-delete off".into(),
+                });
+                self.dirty = true;
             }
             Some((super::Btn::RecordAudio, r)) => {
                 if self.menu.as_ref().is_some_and(|m| m.is_record_audio()) {
@@ -324,6 +395,8 @@ impl Overlay {
             Item::Cancel => "Close".into(),
             Item::Delay(1) => "1 second".into(),
             Item::Delay(n) => format!("{n} seconds"),
+            Item::Lifetime(None) => "Off (keep)".into(),
+            Item::Lifetime(Some(n)) => crate::lifetime::format_long(n),
             Item::RecordAudio(crate::audio::Source::Off) => "No sound".into(),
             Item::RecordAudio(crate::audio::Source::System) => "Computer sound".into(),
             Item::RecordAudio(crate::audio::Source::Mic) => "Microphone".into(),
@@ -344,6 +417,7 @@ impl Overlay {
     fn entry_icon(&self, item: Item) -> Option<Icon> {
         match item {
             Item::Delay(n) => (n == self.ui.delay).then_some(Icon::Check),
+            Item::Lifetime(v) => (v == self.ui.lifetime).then_some(Icon::Check),
             Item::RecordAudio(src) => (src == self.opts.record_audio).then_some(Icon::Check),
             Item::TranslateTo(code, _) => {
                 (self.opts.translate_language == code).then_some(Icon::Check)
@@ -354,7 +428,7 @@ impl Overlay {
 
     fn icon(item: Item) -> Icon {
         match item {
-            Item::Delay(_) | Item::RecordAudio(_) => Icon::Check,
+            Item::Delay(_) | Item::Lifetime(_) | Item::RecordAudio(_) => Icon::Check,
             Item::Copy => Icon::Copy,
             Item::SaveAs => Icon::Save,
             Item::ExtractText => Icon::TextScan,
@@ -449,9 +523,17 @@ impl Overlay {
             let w = 36.0 * s + face.measure(&self.label(menu, *item), em) + 24.0 * s + keys;
             width = width.max(w);
         }
-        width = width.max(if menu.is_delay() { 150.0 } else { 200.0 } * s);
+        width = width.max(
+            if menu.is_delay() {
+                150.0
+            } else if menu.is_lifetime() {
+                215.0
+            } else {
+                200.0
+            } * s,
+        );
         let height: f32 = 2.0 * PAD * s
-            + (if menu.searchable { 38.0 } else { 0.0 }) * s
+            + (if menu.has_input() { 38.0 } else { 0.0 }) * s
             + menu
                 .items
                 .iter()
@@ -478,7 +560,7 @@ impl Overlay {
         let y = y.clamp(margin, (b.bottom() - height - margin).max(margin));
         let frame = RectF::new(x.round(), y.round(), width, height);
         let mut rows = Vec::with_capacity(menu.items.len());
-        let mut ry = frame.y + PAD * s + if menu.searchable { 38.0 * s } else { 0.0 };
+        let mut ry = frame.y + PAD * s + if menu.has_input() { 38.0 * s } else { 0.0 };
         for item in &menu.items {
             if item.is_some() {
                 rows.push(Some(RectF::new(
@@ -524,7 +606,7 @@ impl Overlay {
                     RectF::new(menu.at.x, menu.at.y, 0.0, 0.0),
                     language_items("", &self.opts.translate_language),
                 );
-                submenu.searchable = true;
+                submenu.input = MenuInput::Languages;
                 self.show_menu(submenu)
             }
             Item::TranslateTo(code, _) => {
@@ -557,6 +639,13 @@ impl Overlay {
             Item::StartOver => self.clear_selection(),
             Item::Cancel => self.request_close(),
             Item::Delay(n) => self.ui.delay = n,
+            Item::Lifetime(v) => {
+                self.ui.lifetime = v;
+                self.flash(match v {
+                    Some(n) => format!("Auto-delete after {}", crate::lifetime::format_long(n)),
+                    None => "Auto-delete off".into(),
+                });
+            }
             Item::RecordAudio(src) => self.opts.record_audio = src,
             Item::DeleteMarkup => self.delete_markup(),
             Item::DuplicateMarkup => self.duplicate_markup(),
@@ -578,7 +667,7 @@ impl Overlay {
         let em = 12.5 * s;
         let key_em = 11.0 * s;
         c.panel(frame, 16.0 * s, s);
-        if menu.searchable {
+        if menu.has_input() {
             let search = RectF::new(
                 frame.x + 10.0 * s,
                 frame.y + 8.0 * s,
@@ -586,8 +675,12 @@ impl Overlay {
                 28.0 * s,
             );
             c.fill_rrect(search, search.h / 2.0, Color::rgba(255, 255, 255, 18));
+            let placeholder = match menu.input {
+                MenuInput::Lifetime => "Seconds (e.g. 30, 5m)...",
+                _ => "Search languages...",
+            };
             let label = if menu.search.is_empty() {
-                "Search languages..."
+                placeholder
             } else {
                 &menu.search
             };
@@ -609,7 +702,7 @@ impl Overlay {
                 // Separator.
                 let y = frame.y
                     + PAD * s
-                    + if menu.searchable { 38.0 * s } else { 0.0 }
+                    + if menu.has_input() { 38.0 * s } else { 0.0 }
                     + menu.items[..i]
                         .iter()
                         .map(|it| if it.is_some() { ITEM_H } else { SEP_H })

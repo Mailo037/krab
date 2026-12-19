@@ -1029,9 +1029,10 @@ pub mod clipboard {
 
     /// Add a PNG rendition to the clipboard, but only if it still holds the
     /// image put there at `seq` (the user may have copied something else).
-    pub fn add_png(png: &[u8], seq: u32) -> bool {
+    /// Returns the new clipboard sequence number if the PNG was added.
+    pub fn add_png(png: &[u8], seq: u32) -> Option<u32> {
         if open().is_err() {
-            return false;
+            return None;
         }
         let ok = unsafe {
             if GetClipboardSequenceNumber() != seq {
@@ -1043,7 +1044,24 @@ pub mod clipboard {
             }
         };
         unsafe { CloseClipboard() };
-        ok
+        ok.then(|| unsafe { GetClipboardSequenceNumber() })
+    }
+
+    /// Clear the clipboard, but only if its sequence number is still `seq`
+    /// (nothing else was copied since).
+    pub fn clear_if_seq(seq: u32) -> bool {
+        if seq == 0 || open().is_err() {
+            return false;
+        }
+        let cleared = unsafe {
+            if GetClipboardSequenceNumber() == seq {
+                EmptyClipboard() != 0
+            } else {
+                false
+            }
+        };
+        unsafe { CloseClipboard() };
+        cleared
     }
 }
 

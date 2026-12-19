@@ -24,6 +24,14 @@ pub struct Request {
     pub scroll: bool,
     /// Start with the window that has the focus selected.
     pub active: bool,
+    /// Start as a timed snip using the configured default lifetime.
+    pub timed: bool,
+    /// Auto-delete lifetime in seconds (`None` = config default, `Some(0)` = off).
+    pub lifetime: Option<u32>,
+    /// Override `lifetime_delete_file` for this capture.
+    pub delete_file: Option<bool>,
+    /// Override `lifetime_clear_clipboard` for this capture.
+    pub clear_clipboard: Option<bool>,
 }
 
 impl Default for Request {
@@ -36,6 +44,10 @@ impl Default for Request {
             text: false,
             scroll: false,
             active: false,
+            timed: false,
+            lifetime: None,
+            delete_file: None,
+            clear_clipboard: None,
         }
     }
 }
@@ -49,6 +61,10 @@ pub enum Message {
     Settings,
     /// Start or stop drawing on the live screen.
     Draw,
+    /// Expire all pending timed snips immediately.
+    Expire,
+    /// Reload `config.toml` after a CLI change.
+    ReloadConfig,
     /// The program at this path was just updated: restart into it, but only
     /// if that is the program this instance runs from.
     Updated(String),
@@ -61,25 +77,37 @@ impl Message {
             Message::Quit => "quit".into(),
             Message::Settings => "settings".into(),
             Message::Draw => "draw".into(),
+            Message::Expire => "expire".into(),
+            Message::ReloadConfig => "reload".into(),
             Message::Updated(path) => format!("updated {path}"),
-            Message::Snip(r) => format!(
-                "snip mode={} kind={} delay={} quick={} text={} scroll={} active={}",
-                r.mode.map(Mode::as_str).unwrap_or("default"),
-                if r.kind == Kind::Record {
-                    "record"
-                } else {
-                    "snip"
-                },
-                r.delay,
-                match r.quick {
+            Message::Snip(r) => {
+                let opt = |v: Option<bool>| match v {
                     Some(true) => "yes",
                     Some(false) => "no",
                     None => "default",
-                },
-                if r.text { "yes" } else { "no" },
-                if r.scroll { "yes" } else { "no" },
-                if r.active { "yes" } else { "no" },
-            ),
+                };
+                format!(
+                    "snip mode={} kind={} delay={} quick={} text={} scroll={} active={} timed={} lifetime={} delete_file={} clear_clipboard={}",
+                    r.mode.map(Mode::as_str).unwrap_or("default"),
+                    if r.kind == Kind::Record {
+                        "record"
+                    } else {
+                        "snip"
+                    },
+                    r.delay,
+                    opt(r.quick),
+                    if r.text { "yes" } else { "no" },
+                    if r.scroll { "yes" } else { "no" },
+                    if r.active { "yes" } else { "no" },
+                    if r.timed { "yes" } else { "no" },
+                    match r.lifetime {
+                        Some(n) => n.to_string(),
+                        None => "default".into(),
+                    },
+                    opt(r.delete_file),
+                    opt(r.clear_clipboard),
+                )
+            }
         }
     }
 
@@ -90,6 +118,8 @@ impl Message {
             "quit" => Some(Message::Quit),
             "settings" => Some(Message::Settings),
             "draw" => Some(Message::Draw),
+            "expire" => Some(Message::Expire),
+            "reload" => Some(Message::ReloadConfig),
             "updated" => {
                 let path = line.trim_start().strip_prefix("updated")?.trim();
                 (!path.is_empty()).then(|| Message::Updated(path.to_string()))
@@ -111,6 +141,28 @@ impl Message {
                         "text" => r.text = v == "yes",
                         "scroll" => r.scroll = v == "yes",
                         "active" => r.active = v == "yes",
+                        "timed" => r.timed = v == "yes",
+                        "lifetime" => {
+                            r.lifetime = if v == "default" {
+                                None
+                            } else {
+                                Some(v.parse().ok()?)
+                            }
+                        }
+                        "delete_file" => {
+                            r.delete_file = match v {
+                                "yes" => Some(true),
+                                "no" => Some(false),
+                                _ => None,
+                            }
+                        }
+                        "clear_clipboard" => {
+                            r.clear_clipboard = match v {
+                                "yes" => Some(true),
+                                "no" => Some(false),
+                                _ => None,
+                            }
+                        }
                         "quick" => {
                             r.quick = match v {
                                 "yes" => Some(true),
@@ -201,6 +253,8 @@ mod tests {
             Message::Quit,
             Message::Settings,
             Message::Draw,
+            Message::Expire,
+            Message::ReloadConfig,
             Message::Updated("C:\\Users\\a b\\AppData\\Local\\Programs\\Krab\\krab.exe".into()),
             Message::Snip(Request::default()),
             Message::Snip(Request {
@@ -211,6 +265,10 @@ mod tests {
                 text: false,
                 scroll: false,
                 active: false,
+                timed: true,
+                lifetime: Some(45),
+                delete_file: Some(true),
+                clear_clipboard: Some(false),
             }),
             Message::Snip(Request {
                 mode: Some(Mode::Window),
@@ -233,6 +291,10 @@ mod tests {
                 text: false,
                 scroll: false,
                 active: false,
+                timed: false,
+                lifetime: Some(0),
+                delete_file: Some(false),
+                clear_clipboard: Some(true),
             }),
         ];
         for m in cases {

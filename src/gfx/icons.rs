@@ -102,9 +102,10 @@ pub enum Icon {
     Sound,
     SoundOff,
     Mic,
+    Hourglass,
 }
 
-const COUNT: usize = Icon::Mic as usize + 1;
+const COUNT: usize = Icon::Hourglass as usize + 1;
 
 /// (stroked geometry, filled geometry)
 pub fn source(icon: Icon) -> (&'static str, &'static str) {
@@ -293,6 +294,12 @@ pub fn source(icon: Icon) -> (&'static str, &'static str) {
             "R 9 4 6 10 3 \
              M6.5 11.5 C6.5 15.5 9 17.5 12 17.5 C15 17.5 17.5 15.5 17.5 11.5 \
              M12 17.5 L12 20.5 M9 20.5 L15 20.5",
+            "",
+        ),
+        Icon::Hourglass => (
+            "M6.5 4 L17.5 4 M6.5 20 L17.5 20 \
+             M8 4 L8 6.8 C8 9.2 12 10.6 12 12 C12 13.4 8 14.8 8 17.2 L8 20 \
+             M16 4 L16 6.8 C16 9.2 12 10.6 12 12 C12 13.4 16 14.8 16 17.2 L16 20",
             "",
         ),
     }
@@ -507,6 +514,7 @@ pub const ALL: [Icon; COUNT] = [
     Icon::Sound,
     Icon::SoundOff,
     Icon::Mic,
+    Icon::Hourglass,
 ];
 
 /// Draw `icon` centered on `center`, fitted to a `size` x `size` box.

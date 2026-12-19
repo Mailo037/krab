@@ -121,6 +121,17 @@ struct Session {
     keep: Keep,
     /// The file that was opened for editing.
     origin: Option<PathBuf>,
+    /// Optional per-capture overrides for auto-delete behaviour.
+    delete_file: Option<bool>,
+    clear_clipboard: Option<bool>,
+}
+
+/// Lifetime settings captured when a snip finishes or a recording starts.
+#[derive(Clone, Copy, Debug)]
+struct PendingLifetime {
+    seconds: u32,
+    delete_file: Option<bool>,
+    clear_clipboard: Option<bool>,
 }
 
 impl Session {
@@ -277,6 +288,12 @@ pub struct App {
     busy: usize,
     /// A finished snip waiting to be copied / saved.
     pending: Option<(Finish, Image)>,
+    /// Auto-delete settings for the pending snip.
+    pending_lifetime: Option<PendingLifetime>,
+    /// Auto-delete settings for the active recording.
+    recording_lifetime: Option<PendingLifetime>,
+    /// Captures waiting to expire (delete file / clear clipboard).
+    expiring: Vec<crate::lifetime::Expiring>,
     /// What was on screen for that snip, to be kept with it.
     pending_full: Option<crate::full::Pending>,
     /// The file that snip was made from, for [`Finish::Save`].
@@ -347,6 +364,9 @@ pub fn run(cfg: Config, launch: Launch) -> Result<(), String> {
         sketches: Vec::new(),
         busy: 0,
         pending: None,
+        pending_lifetime: None,
+        recording_lifetime: None,
+        expiring: Vec::new(),
         pending_full: None,
         replace: None,
         last_monitor: None,
@@ -765,6 +785,7 @@ impl App {
             && self.recorder.is_none()
             && self.busy == 0
             && self.pending.is_none()
+            && self.expiring.is_empty()
             && self.settings.is_none()
             && self.pins.is_empty()
             && self.sketches.is_empty()
@@ -1097,10 +1118,19 @@ impl App {
             .mode
             .or_else(|| Mode::parse(&self.cfg.default_mode))
             .unwrap_or(Mode::Rect);
+        let lifetime = match req.lifetime {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None if req.timed || (self.cfg.lifetime_default && start.is_none()) => {
+                Some(self.cfg.lifetime_seconds)
+            }
+            None => None,
+        };
         let shared = Shared {
             mode,
             kind: req.kind,
             delay: self.cfg.delay_seconds,
+            lifetime,
         };
         let mut opts = Options::from_config(&self.cfg);
         if let Some(q) = req.quick {
@@ -1288,7 +1318,13 @@ impl App {
         }
         // An edit window stays where it is and goes on after this snip.
         self.parked = self.session.take().filter(Session::is_window);
-        self.session = Some(Session { wins, keep, origin });
+        self.session = Some(Session {
+            wins,
+            keep,
+            origin,
+            delete_file: req.delete_file,
+            clear_clipboard: req.clear_clipboard,
+        });
         self.session_deadline = self.launch.exit_after.map(|d| Instant::now() + d);
         self.after_input(el, focus);
     }
@@ -1454,7 +1490,26 @@ impl App {
                         Some(PhysicalPosition::new(o.x + sel.x, o.y + sel.y))
                     });
                 }
-                self.pending_full = self.take_full(idx);
+                let lifetime = self.session.as_ref().and_then(|s| {
+                    s.wins[idx]
+                        .overlay
+                        .shared()
+                        .lifetime
+                        .map(|seconds| PendingLifetime {
+                            seconds,
+                            delete_file: s.delete_file,
+                            clear_clipboard: s.clear_clipboard,
+                        })
+                });
+                let hides_temp = lifetime
+                    .is_some_and(|l| l.delete_file.unwrap_or(self.cfg.lifetime_delete_file));
+                self.pending_lifetime = lifetime;
+                // Do not keep a permanent full-screen backup of an auto-deleting snip.
+                self.pending_full = if hides_temp {
+                    None
+                } else {
+                    self.take_full(idx)
+                };
                 self.replace = self.session.as_mut().and_then(|s| s.origin.take());
                 self.close_session();
                 // Delivered from `about_to_wait`: showing a native dialog (a
@@ -1463,7 +1518,17 @@ impl App {
                 self.pending = Some((kind, img));
             }
             Outcome::Delay(secs) => {
-                let shared = self.session.as_ref().map(|s| s.wins[idx].overlay.shared());
+                let (shared, delete_file, clear_clipboard) = self
+                    .session
+                    .as_ref()
+                    .map(|s| {
+                        (
+                            Some(s.wins[idx].overlay.shared()),
+                            s.delete_file,
+                            s.clear_clipboard,
+                        )
+                    })
+                    .unwrap_or((None, None, None));
                 self.close_session();
                 let req = Request {
                     mode: shared.map(|s| s.mode),
@@ -1473,22 +1538,40 @@ impl App {
                     text: false,
                     scroll: false,
                     active: false,
+                    timed: false,
+                    lifetime: shared.and_then(|s| s.lifetime),
+                    delete_file,
+                    clear_clipboard,
                 };
                 self.begin_delay(el, secs, req);
             }
             Outcome::Record(rect) => {
-                let Some((index, native, monitor, markup)) = self.session.as_ref().map(|s| {
-                    (
-                        s.wins[idx].index,
-                        s.wins[idx].native,
-                        s.wins[idx].monitor.clone(),
-                        s.wins[idx].overlay.live_markup(),
-                    )
-                }) else {
+                let Some((index, native, monitor, markup, lifetime)) =
+                    self.session.as_ref().map(|s| {
+                        let lifetime =
+                            s.wins[idx]
+                                .overlay
+                                .shared()
+                                .lifetime
+                                .map(|seconds| PendingLifetime {
+                                    seconds,
+                                    delete_file: s.delete_file,
+                                    clear_clipboard: s.clear_clipboard,
+                                });
+                        (
+                            s.wins[idx].index,
+                            s.wins[idx].native,
+                            s.wins[idx].monitor.clone(),
+                            s.wins[idx].overlay.live_markup(),
+                            lifetime,
+                        )
+                    })
+                else {
                     return;
                 };
                 self.close_session();
                 self.last_monitor = monitor;
+                self.recording_lifetime = lifetime;
                 self.start_recording(el, index, native, rect, markup);
             }
         }
@@ -1567,11 +1650,46 @@ impl App {
         }
     }
 
+    /// Schedule a timed capture to delete its file and/or clear the clipboard
+    /// once its lifetime has elapsed.
+    fn schedule_expiry(
+        &mut self,
+        lifetime: Option<PendingLifetime>,
+        path: Option<PathBuf>,
+        clipboard: Option<output::ClipboardToken>,
+    ) -> Option<String> {
+        let lifetime = lifetime?;
+        let delete_file = lifetime
+            .delete_file
+            .unwrap_or(self.cfg.lifetime_delete_file)
+            && path.is_some();
+        let clear_clipboard = lifetime
+            .clear_clipboard
+            .unwrap_or(self.cfg.lifetime_clear_clipboard)
+            && clipboard.is_some();
+        if !delete_file && !clear_clipboard {
+            return None;
+        }
+        self.expiring.push(crate::lifetime::Expiring::new(
+            lifetime.seconds,
+            path,
+            clipboard,
+            delete_file,
+            clear_clipboard,
+        ));
+        crate::lifetime::expiry_detail(lifetime.seconds, delete_file, clear_clipboard)
+    }
+
     fn deliver(&mut self, el: &ActiveEventLoop, kind: Finish, img: Image) {
         let quality = self.cfg.jpeg_quality;
+        let lifetime = self.pending_lifetime.take();
+        let hide_temp =
+            lifetime.is_some_and(|l| l.delete_file.unwrap_or(self.cfg.lifetime_delete_file));
         match kind {
             Finish::Pin => {
-                self.remember(&img, None);
+                if !hide_temp {
+                    self.remember(&img, None);
+                }
                 let at = self.pin_at.take();
                 self.open_pin(el, img, at);
             }
@@ -1579,9 +1697,13 @@ impl App {
                 let mut title = String::new();
                 let mut detail = String::new();
                 let mut action = None;
+                let mut clip_token = None;
                 if self.cfg.copy_to_clipboard {
-                    match output::copy_image(&img) {
-                        Ok(()) => title = "Copied to clipboard".into(),
+                    match output::copy_image_tracked(&img) {
+                        Ok(token) => {
+                            title = "Copied to clipboard".into();
+                            clip_token = Some(token);
+                        }
                         Err(e) => {
                             title = "Could not copy to the clipboard".into();
                             detail = e;
@@ -1605,10 +1727,25 @@ impl App {
                         action = Some(path);
                     }
                     Some(Err(e)) => {
-                        self.remember(&img, None);
+                        if !hide_temp {
+                            self.remember(&img, None);
+                        }
                         detail = format!("Not saved: {e}");
                     }
-                    None => self.remember(&img, None),
+                    None => {
+                        if !hide_temp {
+                            self.remember(&img, None);
+                        }
+                    }
+                }
+                if let Some(exp) = self.schedule_expiry(lifetime, action.clone(), clip_token) {
+                    detail = if action.is_some() {
+                        format!("{exp} - click to open")
+                    } else if detail.is_empty() {
+                        exp
+                    } else {
+                        format!("{detail} ({exp})")
+                    };
                 }
                 if title.is_empty() {
                     title = "Snip taken".into();
@@ -1618,7 +1755,10 @@ impl App {
             Finish::Save | Finish::SaveCopy => match self.write_edited(kind, &img) {
                 Ok(path) => {
                     self.remember(&img, Some(path.clone()));
-                    let detail = format!("Saved to {} - click to open", folder_name(&path));
+                    let detail = match self.schedule_expiry(lifetime, Some(path.clone()), None) {
+                        Some(exp) => format!("{exp} - click to open"),
+                        None => format!("Saved to {} - click to open", folder_name(&path)),
+                    };
                     self.toast(
                         el,
                         "Screenshot saved".into(),
@@ -1630,37 +1770,48 @@ impl App {
                 // The changes must not get lost: let the user pick a place.
                 Err(e) => {
                     self.quitting = false;
+                    self.pending_lifetime = lifetime;
                     self.toast(el, "Could not save".into(), e, Some(&img), None);
                     self.deliver(el, Finish::SaveAs, img);
                 }
             },
             Finish::SaveAs => {
                 // Copy first so the snip survives a cancelled dialog.
-                let copied = self.cfg.copy_to_clipboard && output::copy_image(&img).is_ok();
+                let clip_token = if self.cfg.copy_to_clipboard {
+                    output::copy_image_tracked(&img).ok()
+                } else {
+                    None
+                };
+                let copied = clip_token.is_some();
                 let result = output::save_as(&img, &self.cfg);
-                self.remember(&img, result.as_ref().ok().cloned().flatten());
+                let saved_path = result.as_ref().ok().cloned().flatten();
+                if saved_path.is_some() || !hide_temp {
+                    self.remember(&img, saved_path.clone());
+                }
                 match result {
                     Ok(Some(path)) => {
                         let name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
+                        let detail =
+                            match self.schedule_expiry(lifetime, Some(path.clone()), clip_token) {
+                                Some(exp) => format!("{exp} - click to open"),
+                                None => format!("{name} - click to open"),
+                            };
                         self.toast(
                             el,
                             "Screenshot saved".into(),
-                            format!("{name} - click to open"),
+                            detail,
                             Some(&img),
                             Some(path),
                         );
                     }
                     Ok(None) if copied => {
-                        self.toast(
-                            el,
-                            "Copied to clipboard".into(),
-                            "Not saved to a file".into(),
-                            Some(&img),
-                            None,
-                        );
+                        let detail = self
+                            .schedule_expiry(lifetime, None, clip_token)
+                            .unwrap_or_else(|| "Not saved to a file".into());
+                        self.toast(el, "Copied to clipboard".into(), detail, Some(&img), None);
                     }
                     Ok(None) => {}
                     Err(e) => self.toast(el, "Could not save".into(), e, Some(&img), None),
@@ -1675,9 +1826,13 @@ impl App {
                 };
                 match saved {
                     Ok(path) => {
-                        self.remember(&img, self.cfg.auto_save.then(|| path.clone()));
+                        if self.cfg.auto_save || !hide_temp {
+                            self.remember(&img, self.cfg.auto_save.then(|| path.clone()));
+                        }
                         output::open_path(&path);
-                        let detail = format!("Saved to {}", folder_name(&path));
+                        let detail = self
+                            .schedule_expiry(lifetime, Some(path.clone()), None)
+                            .unwrap_or_else(|| format!("Saved to {}", folder_name(&path)));
                         self.toast(
                             el,
                             "Opened in your default app".into(),
@@ -2731,6 +2886,27 @@ impl App {
                 self.request(el, req);
             }
         }
+        // Expire any timed snips / clips whose lifetime has elapsed.
+        let mut i = 0;
+        let mut history_dirty = false;
+        while i < self.expiring.len() {
+            if now >= self.expiring[i].deadline {
+                let item = self.expiring.swap_remove(i);
+                let res = item.expire();
+                history_dirty |= res.file_deleted;
+                if let Some(detail) = crate::lifetime::expired_detail(res) {
+                    self.toast(el, "Timed snip expired".into(), detail, None, None);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if history_dirty {
+            if let Some(t) = &self.tray {
+                t.set_history(&crate::history::list());
+            }
+            self.refresh_captures();
+        }
         for win in &mut self.huds {
             if let (Some(ttl), Some(expires)) = (win.ttl, win.expires.as_mut()) {
                 // The pointer on it holds it; the time starts again after.
@@ -2788,6 +2964,9 @@ impl App {
         }
         if let Some((t, _)) = &self.settle {
             consider(*t);
+        }
+        for item in &self.expiring {
+            consider(item.deadline);
         }
         if output::clipboard_busy() {
             // Poll until the background copy is done, then exit if idle.
@@ -2856,6 +3035,13 @@ impl App {
                 el,
                 Request {
                     delay: self.cfg.delay_seconds,
+                    ..Request::default()
+                },
+            ),
+            "timed" => settle(
+                self,
+                Request {
+                    lifetime: Some(self.cfg.lifetime_seconds),
                     ..Request::default()
                 },
             ),
@@ -2998,6 +3184,7 @@ impl App {
         match tray::Tray::create(
             snip_key.as_deref(),
             self.cfg.delay_seconds,
+            self.cfg.lifetime_seconds,
             self.proxy.clone(),
         ) {
             Ok(t) => {
@@ -3346,6 +3533,9 @@ impl App {
                     eprintln!("krab: could not save the settings: {e}");
                 }
                 self.reapply_hotkeys();
+                if let Some(t) = &self.tray {
+                    t.set_lifetime(self.cfg.lifetime_seconds);
+                }
                 self.apply_capture_protection();
             }
             Action::SuspendHotkeys => {
@@ -3533,6 +3723,42 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Message(Message::Ping) => {}
             UserEvent::Message(Message::Settings) => self.open_settings(el),
             UserEvent::Message(Message::Draw) => self.toggle_sketch(el),
+            UserEvent::Message(Message::Expire) => {
+                let mut history_dirty = false;
+                let mut any_file = false;
+                let mut any_clip = false;
+                for item in self.expiring.drain(..) {
+                    let res = item.expire();
+                    history_dirty |= res.file_deleted;
+                    any_file |= res.file_deleted;
+                    any_clip |= res.clipboard_cleared;
+                }
+                if history_dirty {
+                    if let Some(t) = &self.tray {
+                        t.set_history(&crate::history::list());
+                    }
+                    self.refresh_captures();
+                }
+                if let Some(detail) = crate::lifetime::expired_detail(crate::lifetime::Expired {
+                    file_deleted: any_file,
+                    clipboard_cleared: any_clip,
+                }) {
+                    self.toast(el, "Timed snip expired".into(), detail, None, None);
+                }
+            }
+            UserEvent::Message(Message::ReloadConfig) => {
+                self.cfg = Config::load();
+                self.reapply_hotkeys();
+                if let Some(t) = &self.tray {
+                    t.set_lifetime(self.cfg.lifetime_seconds);
+                }
+                self.apply_capture_protection();
+                if let Some(sw) = &mut self.settings {
+                    sw.ui.cfg = self.cfg.clone();
+                    sw.ui.invalidate();
+                    sw.window.request_redraw();
+                }
+            }
             UserEvent::Message(Message::Updated(path)) => {
                 let path = std::path::PathBuf::from(path);
                 let same = |p: &Path| p.canonicalize().ok();
@@ -3565,6 +3791,10 @@ impl ApplicationHandler<UserEvent> for App {
                         active: true,
                         ..Request::default()
                     },
+                    Some(Slot::TimedSnip) => Request {
+                        lifetime: Some(self.cfg.lifetime_seconds),
+                        ..Request::default()
+                    },
                     Some(Slot::Draw) => return self.toggle_sketch(el),
                     Some(Slot::ClearDrawings) => return self.clear_drawings(),
                     Some(Slot::Settings) => return self.open_settings(el),
@@ -3576,6 +3806,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Menu(id) => self.menu(el, &id),
             UserEvent::RecordingDone(result) => {
                 self.recorder = None;
+                let lifetime = self.recording_lifetime.take();
                 self.refresh_captures();
                 self.close_layer();
                 self.huds
@@ -3586,13 +3817,12 @@ impl ApplicationHandler<UserEvent> for App {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        self.toast(
-                            el,
-                            "Recording saved".into(),
-                            format!("{name} - click to open"),
-                            None,
-                            Some(path),
-                        );
+                        let detail = match self.schedule_expiry(lifetime, Some(path.clone()), None)
+                        {
+                            Some(exp) => format!("{exp} - click to open"),
+                            None => format!("{name} - click to open"),
+                        };
+                        self.toast(el, "Recording saved".into(), detail, None, Some(path));
                     }
                     Err(e) => self.toast(el, "Recording failed".into(), e, None, None),
                 }
@@ -3787,7 +4017,11 @@ mod tray {
     use winit::event_loop::EventLoopProxy;
 
     /// Menu entries: (id, label). `None` is a separator.
-    fn entries(snip_hotkey: Option<&str>, delay: u32) -> Vec<Option<(&'static str, String)>> {
+    fn entries(
+        snip_hotkey: Option<&str>,
+        delay: u32,
+        lifetime: u32,
+    ) -> Vec<Option<(&'static str, String)>> {
         let snip = match snip_hotkey {
             Some(h) if cfg!(windows) => format!("New snip\t{}", crate::hotkey::display(h)),
             Some(h) => format!("New snip ({})", crate::hotkey::display(h)),
@@ -3802,6 +4036,10 @@ mod tray {
             Some(("freeform", "Freeform".into())),
             None,
             Some(("delay", format!("Snip in {delay} seconds"))),
+            Some((
+                "timed",
+                format!("Timed snip ({})", crate::lifetime::format_short(lifetime)),
+            )),
             Some(("record", "Record screen".into())),
             Some(("text", "Copy text from screen".into())),
             Some(("scroll", "Scrolling capture".into())),
@@ -3831,6 +4069,7 @@ mod tray {
     pub struct Tray {
         icon: tray_icon::TrayIcon,
         snip: tray_icon::menu::MenuItem,
+        timed: tray_icon::menu::MenuItem,
         recent: tray_icon::menu::Submenu,
         /// What `recent` holds now, to take it out again.
         recent_items: std::cell::RefCell<Vec<tray_icon::menu::MenuItem>>,
@@ -3842,6 +4081,7 @@ mod tray {
         pub fn create(
             snip_hotkey: Option<&str>,
             delay: u32,
+            lifetime: u32,
             proxy: EventLoopProxy<UserEvent>,
         ) -> Result<Tray, String> {
             use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
@@ -3849,14 +4089,18 @@ mod tray {
 
             let menu = Menu::new();
             let mut snip = None;
+            let mut timed = None;
             let recent = Submenu::with_id("recent", "Recent snips", true);
-            for entry in entries(snip_hotkey, delay) {
+            for entry in entries(snip_hotkey, delay, lifetime) {
                 match entry {
                     None => menu.append(&PredefinedMenuItem::separator()),
                     Some((id, label)) => {
                         let item = MenuItem::with_id(id, &label, true, None);
                         if id == "snip" {
                             snip = Some(item.clone());
+                        }
+                        if id == "timed" {
+                            timed = Some(item.clone());
                         }
                         if id == "folder" {
                             menu.append(&recent).map_err(|e| e.to_string())?;
@@ -3896,6 +4140,7 @@ mod tray {
             let tray = Tray {
                 icon,
                 snip: snip.ok_or("menu without snip entry")?,
+                timed: timed.ok_or("menu without timed entry")?,
                 recent,
                 recent_items: Default::default(),
                 recent_sep: Default::default(),
@@ -3946,10 +4191,18 @@ mod tray {
 
         /// Show the current snip shortcut in the menu and tooltip.
         pub fn set_hotkey(&self, snip_hotkey: Option<&str>) {
-            if let Some(Some((_, label))) = entries(snip_hotkey, 0).into_iter().next() {
+            if let Some(Some((_, label))) = entries(snip_hotkey, 0, 0).into_iter().next() {
                 self.snip.set_text(label);
             }
             let _ = self.icon.set_tooltip(Some(tooltip(snip_hotkey)));
+        }
+
+        /// Update the default lifetime shown on the "Timed snip" menu entry.
+        pub fn set_lifetime(&self, lifetime: u32) {
+            self.timed.set_text(format!(
+                "Timed snip ({})",
+                crate::lifetime::format_short(lifetime)
+            ));
         }
     }
 
@@ -3970,6 +4223,7 @@ mod tray {
         proxy: EventLoopProxy<UserEvent>,
         snip_hotkey: Option<String>,
         delay: u32,
+        lifetime: u32,
         /// Labels of the newest snips.
         recent: Vec<String>,
     }
@@ -4044,7 +4298,7 @@ mod tray {
                 recent.push(item("history-clear".into(), "Clear history".into(), true));
             }
             let mut out = Vec::new();
-            for e in entries(self.snip_hotkey.as_deref(), self.delay) {
+            for e in entries(self.snip_hotkey.as_deref(), self.delay, self.lifetime) {
                 match e {
                     None => out.push(ksni::MenuItem::Separator),
                     Some((id, label)) => {
@@ -4071,6 +4325,7 @@ mod tray {
         pub fn create(
             snip_hotkey: Option<&str>,
             delay: u32,
+            lifetime: u32,
             proxy: EventLoopProxy<UserEvent>,
         ) -> Result<Tray, String> {
             use ksni::blocking::TrayMethods;
@@ -4078,6 +4333,7 @@ mod tray {
                 proxy,
                 snip_hotkey: snip_hotkey.map(str::to_string),
                 delay,
+                lifetime,
                 recent: Vec::new(),
             };
             // Desktops without a tray (plain GNOME) simply do not show it.
@@ -4091,6 +4347,10 @@ mod tray {
         pub fn set_hotkey(&self, snip_hotkey: Option<&str>) {
             let h = snip_hotkey.map(str::to_string);
             self.handle.update(move |t| t.snip_hotkey = h);
+        }
+
+        pub fn set_lifetime(&self, lifetime: u32) {
+            self.handle.update(move |t| t.lifetime = lifetime);
         }
 
         pub fn set_history(&self, entries: &[crate::history::Entry]) {

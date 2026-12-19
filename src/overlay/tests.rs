@@ -32,6 +32,7 @@ fn overlay(mode: Mode) -> Overlay {
             mode,
             kind: Kind::Snip,
             delay: 3,
+            lifetime: None,
         },
     )
 }
@@ -117,6 +118,7 @@ fn quick_copy_finishes_on_release() {
             mode: Mode::Rect,
             kind: Kind::Snip,
             delay: 3,
+            lifetime: None,
         },
     );
     drag(&mut o, (10.0, 10.0), (110.0, 60.0));
@@ -183,6 +185,7 @@ fn menu_selects_the_window_under_the_pointer() {
             mode: Mode::Rect,
             kind: Kind::Snip,
             delay: 3,
+            lifetime: None,
         },
     );
     o.pointer_moved(300.0, 250.0);
@@ -230,6 +233,7 @@ fn window_mode_selects_topmost_window_under_cursor() {
             mode: Mode::Window,
             kind: Kind::Snip,
             delay: 3,
+            lifetime: None,
         },
     );
     click(&mut o, (150.0, 100.0));
@@ -243,6 +247,7 @@ fn window_mode_selects_topmost_window_under_cursor() {
             mode: Mode::Window,
             kind: Kind::Snip,
             delay: 3,
+            lifetime: None,
         },
     );
     click(&mut o, (70.0, 240.0));
@@ -257,6 +262,7 @@ fn window_mode_selects_topmost_window_under_cursor() {
             mode: Mode::Window,
             kind: Kind::Snip,
             delay: 3,
+            lifetime: None,
         },
     );
     click(&mut o, (10.0, 290.0));
@@ -552,6 +558,7 @@ fn stacked_windows(mode: Mode) -> Overlay {
             mode,
             kind: Kind::Snip,
             delay: 3,
+            lifetime: None,
         },
     )
 }
@@ -578,6 +585,7 @@ fn a_covered_corner_takes_the_window_edge_not_the_window_on_top() {
         mode: Mode::Window,
         kind: Kind::Snip,
         delay: 3,
+        lifetime: None,
     };
     let mut o = Overlay::new(shot(), &wins, opts, shared);
     click(&mut o, (300.0, 200.0));
@@ -831,6 +839,7 @@ fn the_delay_menu_also_offers_a_wait_from_the_config() {
             mode: Mode::Rect,
             kind: Kind::Snip,
             delay: 7,
+            lifetime: None,
         },
     );
     let slot = delay_slot(&o);
@@ -856,6 +865,7 @@ fn menus_fade_in_frame_by_frame_and_end_exactly() {
         mode: Mode::Rect,
         kind: Kind::Snip,
         delay: 3,
+        lifetime: None,
     };
     let mut o = Overlay::new(shot(), &[], animated, shared);
     let t0 = Instant::now();
@@ -1046,6 +1056,7 @@ fn border_option_frames_the_output() {
             mode: Mode::Rect,
             kind: Kind::Snip,
             delay: 3,
+            lifetime: None,
         },
     );
     drag(&mut o, (50.0, 40.0), (250.0, 190.0));
@@ -1091,6 +1102,7 @@ fn full_hd_drag_then_enter_keeps_the_dragged_size() {
                 mode: Mode::Rect,
                 kind: Kind::Snip,
                 delay: 3,
+                lifetime: None,
             },
         );
         let mut buf = vec![0u32; (w * h) as usize];
@@ -1137,6 +1149,7 @@ fn a_temporary_size_mismatch_does_not_degrade_the_capture() {
         mode: Mode::Window,
         kind: Kind::Snip,
         delay: 3,
+        lifetime: None,
     };
     let mut o = Overlay::new(shot(), &wins, Options::default(), shared);
     // First frame arrives while the window is still small...
@@ -1315,6 +1328,7 @@ fn incremental_frames_match_full_repaints() {
             mode: Mode::Window,
             kind: Kind::Snip,
             delay: 3,
+            lifetime: None,
         },
     );
     let mut fc = FrameCheck::new(&mut o);
@@ -1371,6 +1385,7 @@ fn render_timing() {
             mode: Mode::Rect,
             kind: Kind::Snip,
             delay: 3,
+            lifetime: None,
         },
     );
     let mut buf = vec![0u32; (w * h) as usize];
@@ -2227,7 +2242,7 @@ fn searching_languages_survives_finding_none() {
         menu::language_items("", "fr"),
     );
     assert_eq!(menu.items[0], Some(menu::Item::TranslateTo("fr", "French")));
-    menu.searchable = true;
+    menu.input = menu::MenuInput::Languages;
     o.show_menu(menu);
     for c in "xyz".chars() {
         o.key(Key::Char(c));
@@ -2716,6 +2731,7 @@ fn app_overlay(n: u64, kind: Kind) -> Overlay {
         mode: Mode::Window,
         kind,
         delay: 3,
+        lifetime: None,
     };
     Overlay::new(shot(), &wins, opts, shared)
 }
@@ -2800,4 +2816,54 @@ fn icons_arrive_in_the_background() {
         .map(|a| a.id)
         .collect();
     assert_eq!(without, [3]);
+}
+
+#[test]
+fn lifetime_can_be_typed_scrolled_and_toggled_in_the_overlay() {
+    let mut o = overlay(Mode::Rect);
+    assert_eq!(o.shared().lifetime, None);
+
+    // Before selecting, 'l' opens the lifetime picker where you can type seconds.
+    o.key(Key::Char('l'));
+    assert!(o.menu.as_ref().is_some_and(|m| m.is_lifetime()));
+    o.key(Key::Char('4'));
+    o.key(Key::Char('5'));
+    o.key(Key::Enter);
+    assert_eq!(o.shared().lifetime, Some(45));
+    assert!(o.menu.is_none());
+
+    // After selecting, Ctrl+L opens the lifetime picker too (e.g. type "2m").
+    drag(&mut o, (50.0, 50.0), (200.0, 150.0));
+    o.set_mods(Mods {
+        ctrl: true,
+        ..Mods::default()
+    });
+    o.key(Key::Char('l'));
+    o.set_mods(Mods::default());
+    assert!(o.menu.as_ref().is_some_and(|m| m.is_lifetime()));
+    o.key(Key::Char('2'));
+    o.key(Key::Char('m'));
+    o.key(Key::Enter);
+    assert_eq!(o.shared().lifetime, Some(120));
+
+    // Wheel over the lifetime button steps through presets.
+    let slot = o
+        .bars()
+        .main
+        .as_ref()
+        .unwrap()
+        .slots
+        .iter()
+        .find(|s| s.btn == Btn::Lifetime)
+        .unwrap()
+        .rect;
+    o.pointer_moved(slot.center().x, slot.center().y);
+    o.scroll(1.0);
+    assert_eq!(o.shared().lifetime, Some(300));
+
+    // Right-clicking the lifetime button toggles it off and back to default.
+    right_click(&mut o, slot.center());
+    assert_eq!(o.shared().lifetime, None);
+    right_click(&mut o, slot.center());
+    assert_eq!(o.shared().lifetime, Some(30));
 }

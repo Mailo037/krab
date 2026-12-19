@@ -400,6 +400,7 @@ fn overlay(px: &[u32], windows: &[WinInfo], mode: Mode, kind: Kind) -> Overlay {
             mode,
             kind,
             delay: 3,
+            lifetime: None,
         },
     )
 }
@@ -744,6 +745,7 @@ fn scene_settings() -> (Vec<u32>, u32, u32) {
         [
             Status::Active,
             Status::Taken,
+            Status::Active,
             Status::Active,
             Status::Active,
             Status::Active,

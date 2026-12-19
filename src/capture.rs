@@ -125,6 +125,58 @@ impl Capture {
     }
 }
 
+/// Find a window by numeric ID or case-insensitive title match (exact first,
+/// then top-most substring match).
+pub fn find_window<'a>(windows: &'a [WinInfo], query: &str) -> Option<&'a WinInfo> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Ok(id) = q.parse::<u64>() {
+        if let Some(w) = windows.iter().find(|w| w.id == id) {
+            return Some(w);
+        }
+    }
+    let lower = q.to_ascii_lowercase();
+    windows
+        .iter()
+        .find(|w| w.title.to_ascii_lowercase() == lower)
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|w| w.title.to_ascii_lowercase().contains(&lower))
+        })
+}
+
+/// Find a monitor by 0-based index, `"primary"`, or case-insensitive name match.
+pub fn find_screen<'a>(shots: &'a [Shot], query: &str) -> Option<(usize, &'a Shot)> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if q.eq_ignore_ascii_case("primary") {
+        return shots
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.primary)
+            .or_else(|| shots.first().map(|s| (0, s)));
+    }
+    if let Ok(idx) = q.parse::<usize>() {
+        return shots.get(idx).map(|s| (idx, s));
+    }
+    let lower = q.to_ascii_lowercase();
+    shots
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.name.to_ascii_lowercase() == lower)
+        .or_else(|| {
+            shots
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.name.to_ascii_lowercase().contains(&lower))
+        })
+}
+
 /// Grab every monitor plus the window list; with `active`, also note which
 /// window has the focus.
 pub fn capture_all(active: bool) -> Result<Capture, String> {
@@ -562,5 +614,49 @@ mod tests {
             s.native_to_local(RectI::new(-1900, 10, 100, 50)),
             RectI::new(20, 10, 100, 50)
         );
+    }
+
+    #[test]
+    fn find_window_matches_id_exact_and_substring() {
+        let wins = vec![
+            WinInfo {
+                rect: RectI::new(0, 0, 800, 600),
+                title: "Firefox — GitHub".into(),
+                id: 101,
+            },
+            WinInfo {
+                rect: RectI::new(10, 10, 900, 700),
+                title: "Firefox".into(),
+                id: 202,
+            },
+            WinInfo {
+                rect: RectI::new(20, 20, 1000, 800),
+                title: "Visual Studio Code".into(),
+                id: 303,
+            },
+        ];
+        assert_eq!(find_window(&wins, "303").map(|w| w.id), Some(303));
+        // Exact title match beats an earlier substring match.
+        assert_eq!(find_window(&wins, "firefox").map(|w| w.id), Some(202));
+        // Substring match picks the top-most window.
+        assert_eq!(find_window(&wins, "github").map(|w| w.id), Some(101));
+        assert!(find_window(&wins, "nonexistent").is_none());
+    }
+
+    #[test]
+    fn find_screen_matches_index_primary_and_name() {
+        let mut s0 = shot(RectI::new(0, 0, 1920, 1080), 1920, 1080);
+        s0.name = r"\\.\DISPLAY1".into();
+        s0.primary = false;
+        let mut s1 = shot(RectI::new(1920, 0, 2560, 1440), 2560, 1440);
+        s1.name = r"\\.\DISPLAY2".into();
+        s1.primary = true;
+        let shots = [s0, s1];
+
+        assert_eq!(find_screen(&shots, "0").map(|(i, _)| i), Some(0));
+        assert_eq!(find_screen(&shots, "1").map(|(i, _)| i), Some(1));
+        assert_eq!(find_screen(&shots, "primary").map(|(i, _)| i), Some(1));
+        assert_eq!(find_screen(&shots, "display1").map(|(i, _)| i), Some(0));
+        assert!(find_screen(&shots, "9").is_none());
     }
 }

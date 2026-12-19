@@ -13,6 +13,8 @@ pub struct Config {
     pub hotkey_alt: String,
     /// Global hotkey that snips the window that has the focus.
     pub hotkey_active: String,
+    /// Global hotkey that starts a timed (auto-deleting) snip.
+    pub hotkey_timed: String,
     /// Global hotkey that starts a screen recording.
     pub hotkey_record: String,
     /// Global hotkey that copies the text in a selected area.
@@ -58,6 +60,14 @@ pub struct Config {
     pub precapture_windows: bool,
     /// Seconds used by the delay button.
     pub delay_seconds: u32,
+    /// Default lifetime in seconds for timed snips (auto-delete).
+    pub lifetime_seconds: u32,
+    /// Apply the default lifetime to every snip automatically.
+    pub lifetime_default: bool,
+    /// Delete the saved file when a timed snip expires.
+    pub lifetime_delete_file: bool,
+    /// Clear the clipboard when a timed snip expires (only if it still holds the snip).
+    pub lifetime_clear_clipboard: bool,
     /// Recording format: mp4 or gif (MP4 supports sound).
     pub record_format: String,
     /// Frames per second for screen recordings.
@@ -107,6 +117,7 @@ impl Default for Config {
             hotkey: default_hotkey().into(),
             hotkey_alt: default_hotkey_alt().into(),
             hotkey_active: default_hotkey_active().into(),
+            hotkey_timed: default_hotkey_timed().into(),
             hotkey_record: default_hotkey_record().into(),
             hotkey_text: default_hotkey_text().into(),
             hotkey_draw: default_hotkey_draw().into(),
@@ -129,6 +140,10 @@ impl Default for Config {
             loupe: true,
             precapture_windows: true,
             delay_seconds: 3,
+            lifetime_seconds: 30,
+            lifetime_default: false,
+            lifetime_delete_file: true,
+            lifetime_clear_clipboard: true,
             record_format: "mp4".into(),
             record_fps: 30,
             record_audio: "off".into(),
@@ -176,6 +191,14 @@ fn default_hotkey_active() -> &'static str {
         ""
     } else {
         "Alt+PrintScreen"
+    }
+}
+
+fn default_hotkey_timed() -> &'static str {
+    if cfg!(target_os = "macos") {
+        ""
+    } else {
+        "Alt+Shift+L"
     }
 }
 
@@ -261,6 +284,9 @@ impl Config {
         self.jpeg_quality = self.jpeg_quality.clamp(10, 100);
         self.border_width = self.border_width.clamp(1, 32);
         self.delay_seconds = self.delay_seconds.clamp(1, 60);
+        self.lifetime_seconds = self
+            .lifetime_seconds
+            .clamp(crate::lifetime::MIN_SECONDS, crate::lifetime::MAX_SECONDS);
         self.record_format = crate::record::Format::parse(&self.record_format)
             .as_str()
             .into();
@@ -333,6 +359,10 @@ impl Config {
              # toast_size:      small | medium | large (how big notifications are)\n\
              # frame_colors:   two colours for the background of framed snips\n\
              # precapture_windows: true keeps covered windows as they were when the snip started\n\
+             # lifetime_seconds: default auto-delete lifetime in seconds for timed snips\n\
+             # lifetime_default: true auto-deletes every snip after lifetime_seconds by default\n\
+             # lifetime_delete_file: true deletes the saved file when a timed snip expires\n\
+             # lifetime_clear_clipboard: true removes the snip from the clipboard when it expires\n\
              # auto_update:     true installs new versions automatically, false only via `krab --update`\n\
              # captures_view:   grid | list (the Captures page in the settings)\n\
              # captures_size:   104 to 600, how wide the pictures in the grid are\n\

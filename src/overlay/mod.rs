@@ -64,6 +64,8 @@ pub struct Shared {
     pub kind: Kind,
     /// Seconds used by the delay button.
     pub delay: u32,
+    /// Auto-delete lifetime in seconds (`None` = keep permanently).
+    pub lifetime: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +73,7 @@ pub enum Btn {
     Kind(Kind),
     Mode(Mode),
     Delay,
+    Lifetime,
     Cancel,
     Tool(Tool),
     Undo,
@@ -211,6 +214,8 @@ pub struct Options {
     pub record_format: crate::record::Format,
     /// Sound included in MP4 recordings.
     pub record_audio: crate::audio::Source,
+    /// Default lifetime in seconds when toggling lifetime on in the overlay.
+    pub lifetime_default_secs: u32,
     /// Fade menus, tooltips and the like in as they appear.
     pub animate: bool,
 }
@@ -233,6 +238,7 @@ impl Options {
             translate_language: cfg.translate_language.clone(),
             record_format: crate::record::Format::parse(&cfg.record_format),
             record_audio: crate::audio::Source::parse(&cfg.record_audio),
+            lifetime_default_secs: cfg.lifetime_seconds,
             animate: crate::platform::animations_enabled(),
         }
     }
@@ -256,6 +262,7 @@ impl Default for Options {
             translate_language: "de".into(),
             record_format: crate::record::Format::Mp4,
             record_audio: crate::audio::Source::Off,
+            lifetime_default_secs: 30,
             // Off by default so a rendered frame does not depend on timing.
             animate: false,
         }
@@ -647,6 +654,7 @@ impl Overlay {
             mode: Mode::Rect,
             kind: Kind::Snip,
             delay: 0,
+            lifetime: None,
         };
         let mut ov = Self::new(shot, &[], opts, shared);
         ov.sel = Some(Selection {
@@ -2151,6 +2159,9 @@ impl Overlay {
             };
             self.ui.delay = STEPS[n];
             self.dirty = true;
+        } else if self.hover_btn == Some(Btn::Lifetime) {
+            self.ui.lifetime = crate::lifetime::step(self.ui.lifetime, dy > 0.0);
+            self.dirty = true;
         } else if self.hover_btn == Some(Btn::RecordFormat) {
             self.toggle_record_format();
         } else if self.hover_btn == Some(Btn::RecordAudio) {
@@ -2245,8 +2256,8 @@ impl Overlay {
             return self.question_key(key);
         }
         if let Some(menu) = &mut self.menu {
-            if menu.searchable {
-                match key {
+            match menu.input {
+                menu::MenuInput::Languages => match key {
                     Key::Char(c) if !self.mods.ctrl && !c.is_control() => {
                         menu.search.push(c);
                         menu.items =
@@ -2262,7 +2273,39 @@ impl Overlay {
                         return;
                     }
                     _ => {}
-                }
+                },
+                menu::MenuInput::Lifetime => match key {
+                    Key::Char(c) if !self.mods.ctrl && !c.is_control() => {
+                        if c.is_ascii_digit()
+                            || matches!(
+                                c.to_ascii_lowercase(),
+                                's' | 'm' | 'h' | 'o' | 'f' | 'n' | 'e' | ' '
+                            )
+                        {
+                            menu.search.push(c);
+                            menu.items = menu::lifetime_items(
+                                &menu.search,
+                                self.ui.lifetime,
+                                self.opts.lifetime_default_secs,
+                            );
+                            menu.hover = (!menu.items.is_empty()).then_some(0);
+                        }
+                        return;
+                    }
+                    Key::Backspace => {
+                        menu.search.pop();
+                        menu.items = menu::lifetime_items(
+                            &menu.search,
+                            self.ui.lifetime,
+                            self.opts.lifetime_default_secs,
+                        );
+                        menu.hover =
+                            (!menu.search.is_empty() && !menu.items.is_empty()).then_some(0);
+                        return;
+                    }
+                    _ => {}
+                },
+                menu::MenuInput::None => {}
             }
             let n = menu.items.len();
             let step = |from: Option<usize>, fwd: bool| {
@@ -2333,6 +2376,7 @@ impl Overlay {
         }
         match c {
             'c' => self.confirm(),
+            'l' if !self.windowed => self.activate(Btn::Lifetime),
             's' if self.sel.is_some() && self.ui.kind == Kind::Snip => self.finish(Finish::SaveAs),
             't' if self.sel.is_some() && self.ui.kind == Kind::Snip => self.finish(Finish::Pin),
             'u' if self.sel.is_some() && self.ui.kind == Kind::Snip => self.finish(Finish::Upload),
@@ -2358,6 +2402,10 @@ impl Overlay {
             return;
         }
         if self.sel.is_none() {
+            if c == 'l' {
+                self.activate(Btn::Lifetime);
+                return;
+            }
             let mode = match c {
                 'r' => Mode::Rect,
                 'f' if self.ui.kind == Kind::Snip => Mode::Freeform,
@@ -2791,6 +2839,7 @@ impl Overlay {
         match btn {
             Btn::Kind(k) => self.ui.kind == k,
             Btn::Mode(m) => self.ui.mode == m,
+            Btn::Lifetime => self.ui.lifetime.is_some(),
             Btn::Tool(t) => self.tool == t,
             Btn::Color(i) => theme::PALETTE[i as usize] == self.color,
             Btn::Frame => self.opts.frame.is_some(),
@@ -2832,6 +2881,22 @@ impl Overlay {
                 }
             }
             Btn::Delay => self.outcome = Some(Outcome::Delay(self.ui.delay)),
+            Btn::Lifetime => {
+                if self.menu.as_ref().is_some_and(|m| m.is_lifetime()) {
+                    self.menu = None;
+                } else {
+                    let anchor = self
+                        .bars()
+                        .iter()
+                        .flat_map(|b| b.slots.iter())
+                        .find(|sl| sl.btn == Btn::Lifetime)
+                        .map(|sl| sl.rect)
+                        .unwrap_or_else(|| {
+                            RectF::new(self.w as f32 / 2.0, 64.0 * self.scale, 0.0, 0.0)
+                        });
+                    self.open_lifetime_menu(anchor);
+                }
+            }
             Btn::Cancel => self.request_close(),
             Btn::Tool(t) => {
                 self.commit_text();

@@ -1,9 +1,25 @@
 //! Command line parsing. Hand-rolled: it runs on every launch, before the
 //! first pixel is captured, so it stays allocation-light and dependency-free.
 
+use crate::geom::RectI;
 use crate::ipc::Request;
 use crate::overlay::{Kind, Mode};
 use std::path::PathBuf;
+
+/// Subcommands for `krab lifetime ...`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LifetimeCmd {
+    /// Print the current auto-delete settings.
+    Show,
+    /// Set the default lifetime in seconds.
+    Set(u32),
+    /// Turn auto-delete for every snip on or off by default.
+    Default(bool),
+    /// Turn deleting the saved file on expiry on or off.
+    File(bool),
+    /// Turn clearing the clipboard on expiry on or off.
+    Clipboard(bool),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -17,6 +33,20 @@ pub enum Command {
     Settings,
     /// Start or stop drawing on the live screen.
     Draw,
+    /// Immediately expire all pending timed snips in the running daemon.
+    Expire,
+    /// Show or change auto-delete (lifetime) settings from the terminal.
+    Lifetime(LifetimeCmd),
+    /// List visible top-level windows (ID, size, position, title).
+    Windows,
+    /// List connected monitors / screens (index, size, position, scale, name).
+    Screens,
+    /// List recent captures, or clear the history list.
+    History {
+        clear: bool,
+    },
+    /// Show daemon status and key configuration.
+    Status,
     Autostart(bool),
     /// Check for a new version and install it.
     Update,
@@ -40,6 +70,24 @@ pub struct Args {
     pub output: Option<PathBuf>,
     /// Capture the whole screen immediately, without the overlay.
     pub now: bool,
+    /// Capture or record a specific window directly (ID or title substring).
+    pub window: Option<String>,
+    /// Capture or record a specific monitor directly (index, "primary", or name).
+    pub screen: Option<String>,
+    /// Capture or record a specific pixel rectangle (`x,y,w,h` or `WxH+X+Y`).
+    pub region: Option<RectI>,
+    /// Recording duration in seconds for headless recordings (`--duration 10s`).
+    pub duration: Option<u32>,
+    /// Override recording FPS (`--fps 60`).
+    pub fps: Option<u32>,
+    /// Override recording audio (`off`, `system`, `mic`, `both`).
+    pub audio: Option<String>,
+    /// Override output format (`png`, `jpg`, `bmp`, `gif`, `mp4`).
+    pub format: Option<String>,
+    /// Upload the captured image to tmpfiles.org and print the link.
+    pub upload: bool,
+    /// Print JSON output (for `windows`, `screens`, `history`, `status`).
+    pub json: bool,
     /// Never hand the request to an already running instance.
     pub standalone: bool,
     /// Suppress the "Krab is running" toast when starting the daemon.
@@ -58,11 +106,30 @@ pub struct Args {
     pub restarted: bool,
 }
 
+impl Args {
+    /// Whether this invocation captures/records directly without opening the overlay.
+    pub fn is_headless(&self) -> bool {
+        self.now
+            || self.window.is_some()
+            || self.screen.is_some()
+            || self.region.is_some()
+            || self.duration.is_some()
+    }
+}
+
 pub const HELP: &str = "\
 Krab - a lightweight snipping tool that opens in milliseconds
 
 USAGE:
     krab [MODE] [OPTIONS]      take a snip
+    krab timed [TIME] [OPTS]   take an auto-deleting snip (default lifetime or TIME)
+    krab record [OPTIONS]      record the screen or a specific window/screen/region
+    krab windows [--json]      list open windows (ID, size, position, title)
+    krab screens [--json]      list connected screens/monitors
+    krab history [clear]       list recent captures or clear history
+    krab status [--json]       show daemon status and current settings
+    krab expire                immediately delete/clear all pending timed snips
+    krab lifetime [SUBCMD]     view or configure auto-delete settings
     krab --draw                draw on the live screen; again: keep the drawing, use
                                the screen (Windows)
     krab --daemon              run in the background (tray icon + global hotkey)
@@ -73,18 +140,40 @@ MODES:
     full          the whole screen
     freeform      draw any shape
 
+TARGETED / HEADLESS CAPTURE & RECORDING:
+    -w, --window <TITLE|ID>    capture/record a specific window directly (no overlay)
+    -s, --screen <IDX|NAME>    capture/record a specific screen (0, 1, primary, name)
+        --region <X,Y,W,H>     capture/record an exact rectangle (or WxH+X+Y)
+        --now                  capture immediately without the overlay
+        --duration <TIME>      record for TIME (e.g. 10s, 1m) and stop automatically
+        --fps <N>              recording frame rate (1-60)
+        --audio <SRC>          recording sound: off | system | mic | both
+        --format <FMT>         output format: png | jpg | bmp | gif | mp4
+        --upload               upload captured image to tmpfiles.org and print URL
+        --json                 machine-readable JSON output
+
 OPTIONS:
     -a, --active               start with the active window selected
     -d, --delay <SECONDS>      wait before capturing (menus, hover states...)
+    -l, --lifetime <TIME>      auto-delete the capture after TIME (e.g. 30, 5m, 0=off)
+        --delete-file          delete the saved file when the lifetime expires
+        --keep-file            keep the saved file when the lifetime expires
+        --clear-clipboard      remove from clipboard when the lifetime expires
+        --keep-clipboard       keep on clipboard when the lifetime expires
     -r, --record               record the screen instead of taking a picture
-    -t, --text                 copy the text in the selected area (OCR)
+    -t, --text                 copy the text in the selected area (OCR; prints in CLI)
         --scroll               scroll the selected area and stitch one tall image
     -c, --copy                 copy as soon as the area is selected
     -e, --edit                 always open the markup tools after selecting
-    -o, --output <FILE>        also save the result to FILE (png, jpg, bmp, gif)
-        --now                  capture the full screen (with --active: the active
-                               window) right now, no overlay
+    -o, --output <FILE>        also save the result to FILE (png, jpg, bmp, gif, mp4)
         --standalone           do not reuse the background instance
+
+AUTO-DELETE SETTINGS (`krab lifetime`):
+    krab lifetime                      show current auto-delete settings
+    krab lifetime set <TIME>           set default lifetime (e.g. 30s, 2m, 1h)
+    krab lifetime default <on|off>     auto-delete every snip by default
+    krab lifetime file <on|off>        delete saved file when expired
+    krab lifetime clipboard <on|off>   remove from clipboard when expired
 
 BACKGROUND INSTANCE:
         --daemon               start it
@@ -93,12 +182,71 @@ BACKGROUND INSTANCE:
         --settings             open the settings window
         --config               open the configuration file
         --update               install the newest version now
-        --install              install Krab as an app (Start menu, Applications, app menu)
+        --install              install Krab as an app (and add `krab` to PATH)
         --uninstall            remove the installed app
 
     -h, --help                 show this help
     -V, --version              show the version
 ";
+
+/// Parse `x,y,w,h` or `WxH+X+Y` (with optional negative offsets) into a [`RectI`].
+pub fn parse_region(s: &str) -> Result<RectI, String> {
+    let s = s.trim();
+    if s.contains(',') {
+        let parts: Vec<&str> = s.split(',').collect();
+        if parts.len() != 4 {
+            return Err(format!("--region expects x,y,w,h or WxH+X+Y, got '{s}'"));
+        }
+        let n = |i: usize| {
+            parts[i]
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| format!("--region has invalid number '{}'", parts[i]))
+        };
+        let (x, y, w, h) = (n(0)?, n(1)?, n(2)?, n(3)?);
+        if w <= 0 || h <= 0 {
+            return Err("--region width and height must be positive".into());
+        }
+        return Ok(RectI::new(x, y, w, h));
+    }
+    // WxH+X+Y form (e.g. 800x600+100+200 or 800x600-100+50)
+    let lower = s.to_ascii_lowercase();
+    let (w_str, rest) = lower
+        .split_once('x')
+        .ok_or_else(|| format!("--region expects x,y,w,h or WxH+X+Y, got '{s}'"))?;
+    let w: i32 = w_str
+        .parse()
+        .map_err(|_| format!("--region has invalid width '{w_str}'"))?;
+    let sign1 = rest
+        .find(['+', '-'])
+        .ok_or_else(|| format!("--region expects x,y,w,h or WxH+X+Y, got '{s}'"))?;
+    let h: i32 = rest[..sign1]
+        .parse()
+        .map_err(|_| format!("--region has invalid height '{}'", &rest[..sign1]))?;
+    let coords = &rest[sign1..];
+    let sign2 = coords[1..]
+        .find(['+', '-'])
+        .map(|i| i + 1)
+        .ok_or_else(|| format!("--region expects x,y,w,h or WxH+X+Y, got '{s}'"))?;
+    let x: i32 = coords[..sign2]
+        .parse()
+        .map_err(|_| format!("--region has invalid x '{}'", &coords[..sign2]))?;
+    let y: i32 = coords[sign2..]
+        .parse()
+        .map_err(|_| format!("--region has invalid y '{}'", &coords[sign2..]))?;
+    if w <= 0 || h <= 0 {
+        return Err("--region width and height must be positive".into());
+    }
+    Ok(RectI::new(x, y, w, h))
+}
+
+fn parse_bool(flag: &str, v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        _ => Err(format!("{flag} expects on or off, got '{v}'")),
+    }
+}
 
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut req = Request::default();
@@ -107,6 +255,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
         command: Command::Help,
         output: None,
         now: false,
+        window: None,
+        screen: None,
+        region: None,
+        duration: None,
+        fps: None,
+        audio: None,
+        format: None,
+        upload: false,
+        json: false,
         standalone: false,
         quiet: false,
         trace: false,
@@ -116,8 +273,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
         installed: false,
         restarted: false,
     };
-    let mut it = args.into_iter();
-    let value = |it: &mut dyn Iterator<Item = String>, flag: &str| -> Result<String, String> {
+    let mut it = args.into_iter().peekable();
+    let value = |it: &mut std::iter::Peekable<I::IntoIter>, flag: &str| -> Result<String, String> {
         it.next().ok_or_else(|| format!("{flag} needs a value"))
     };
     while let Some(arg) = it.next() {
@@ -129,6 +286,55 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
             "--config" | "config" => command = Some(Command::OpenConfig),
             "--settings" | "settings" => command = Some(Command::Settings),
             "--draw" | "draw" => command = Some(Command::Draw),
+            "--expire" | "expire" => command = Some(Command::Expire),
+            "--windows" | "windows" => command = Some(Command::Windows),
+            "--screens" | "screens" | "--monitors" | "monitors" => command = Some(Command::Screens),
+            "--status" | "status" => command = Some(Command::Status),
+            "--history" | "history" => {
+                let clear = if it.peek().is_some_and(|s| s.eq_ignore_ascii_case("clear")) {
+                    it.next();
+                    true
+                } else {
+                    false
+                };
+                command = Some(Command::History { clear });
+            }
+            "lifetime" => {
+                let sub = match it.next().as_deref() {
+                    None | Some("show") | Some("status") => LifetimeCmd::Show,
+                    Some("set") => {
+                        let v = value(&mut it, "lifetime set")?;
+                        let secs = crate::lifetime::parse_positive(&v).ok_or_else(|| {
+                            format!(
+                                "lifetime set expects a positive duration (e.g. 30s, 2m), got '{v}'"
+                            )
+                        })?;
+                        LifetimeCmd::Set(secs)
+                    }
+                    Some("default") => {
+                        let v = value(&mut it, "lifetime default")?;
+                        LifetimeCmd::Default(parse_bool("lifetime default", &v)?)
+                    }
+                    Some("file") => {
+                        let v = value(&mut it, "lifetime file")?;
+                        LifetimeCmd::File(parse_bool("lifetime file", &v)?)
+                    }
+                    Some("clipboard") => {
+                        let v = value(&mut it, "lifetime clipboard")?;
+                        LifetimeCmd::Clipboard(parse_bool("lifetime clipboard", &v)?)
+                    }
+                    Some("expire") => {
+                        command = Some(Command::Expire);
+                        continue;
+                    }
+                    Some(other) => {
+                        return Err(format!(
+                            "unknown lifetime subcommand '{other}' (use show, set, default, file, or clipboard)"
+                        ));
+                    }
+                };
+                command = Some(Command::Lifetime(sub));
+            }
             "--update" | "update" => command = Some(Command::Update),
             "--background" => out.background = true,
             "--updated" => out.updated = true,
@@ -138,11 +344,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
             "--uninstall" | "uninstall" => command = Some(Command::Uninstall),
             "--autostart" => {
                 let v = value(&mut it, "--autostart")?;
-                command = Some(Command::Autostart(match v.to_ascii_lowercase().as_str() {
-                    "on" | "true" | "1" | "yes" => true,
-                    "off" | "false" | "0" | "no" => false,
-                    _ => return Err(format!("--autostart expects on or off, got '{v}'")),
-                }));
+                command = Some(Command::Autostart(parse_bool("--autostart", &v)?));
             }
             "--hold-clipboard" => {
                 let kind = value(&mut it, "--hold-clipboard")?;
@@ -160,6 +362,28 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
                     .map_err(|_| format!("--delay expects seconds, got '{v}'"))?
                     .min(3600);
             }
+            "--timed" | "timed" => {
+                req.timed = true;
+                if let Some(next) = it.peek() {
+                    if !next.starts_with('-') && Mode::parse(next).is_none() {
+                        if let Some(secs) = crate::lifetime::parse_positive(next) {
+                            req.lifetime = Some(secs);
+                            it.next();
+                        }
+                    }
+                }
+            }
+            "-l" | "--lifetime" | "--ttl" => {
+                let v = value(&mut it, "--lifetime")?;
+                let secs = crate::lifetime::parse_duration(&v).ok_or_else(|| {
+                    format!("--lifetime expects a duration (e.g. 30, 5m, 0), got '{v}'")
+                })?;
+                req.lifetime = Some(secs);
+            }
+            "--delete-file" => req.delete_file = Some(true),
+            "--keep-file" => req.delete_file = Some(false),
+            "--clear-clipboard" => req.clear_clipboard = Some(true),
+            "--keep-clipboard" => req.clear_clipboard = Some(false),
             "-r" | "--record" | "record" => req.kind = Kind::Record,
             "-t" | "--text" | "text" => req.text = true,
             "--scroll" | "scroll" => req.scroll = true,
@@ -167,6 +391,49 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
             "-c" | "--copy" => req.quick = Some(true),
             "-e" | "--edit" => req.quick = Some(false),
             "-o" | "--output" => out.output = Some(PathBuf::from(value(&mut it, "--output")?)),
+            "-w" | "--window" => out.window = Some(value(&mut it, "--window")?),
+            "-s" | "--screen" | "--monitor" => out.screen = Some(value(&mut it, "--screen")?),
+            "--region" => out.region = Some(parse_region(&value(&mut it, "--region")?)?),
+            "--duration" => {
+                let v = value(&mut it, "--duration")?;
+                let secs = crate::lifetime::parse_positive(&v).ok_or_else(|| {
+                    format!("--duration expects a positive time (e.g. 10s, 1m), got '{v}'")
+                })?;
+                out.duration = Some(secs);
+                req.kind = Kind::Record;
+            }
+            "--fps" => {
+                let v = value(&mut it, "--fps")?;
+                let n = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("--fps expects a number (1-60), got '{v}'"))?;
+                if !(1..=60).contains(&n) {
+                    return Err("--fps must be between 1 and 60".into());
+                }
+                out.fps = Some(n);
+            }
+            "--audio" => {
+                let v = value(&mut it, "--audio")?;
+                let low = v.to_ascii_lowercase();
+                if !matches!(low.as_str(), "off" | "system" | "mic" | "both") {
+                    return Err(format!(
+                        "--audio expects off, system, mic, or both, got '{v}'"
+                    ));
+                }
+                out.audio = Some(low);
+            }
+            "--format" => {
+                let v = value(&mut it, "--format")?;
+                let low = v.to_ascii_lowercase();
+                if !matches!(low.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "gif" | "mp4") {
+                    return Err(format!(
+                        "--format expects png, jpg, bmp, gif, or mp4, got '{v}'"
+                    ));
+                }
+                out.format = Some(if low == "jpeg" { "jpg".into() } else { low });
+            }
+            "--upload" => out.upload = true,
+            "--json" => out.json = true,
             "--now" => out.now = true,
             "--standalone" => out.standalone = true,
             "--quiet" => out.quiet = true,
@@ -218,11 +485,13 @@ mod tests {
 
     #[test]
     fn modes_and_flags_combine() {
-        let r = snip("window --delay 5 --copy");
+        let r = snip("window --delay 5 --lifetime 2m --copy");
         assert_eq!(
-            (r.mode, r.delay, r.quick),
-            (Some(Mode::Window), 5, Some(true))
+            (r.mode, r.delay, r.lifetime, r.quick),
+            (Some(Mode::Window), 5, Some(120), Some(true))
         );
+        let r = snip("-l 0");
+        assert_eq!(r.lifetime, Some(0));
         let r = snip("-m full -r");
         assert_eq!((r.mode, r.kind), (Some(Mode::Fullscreen), Kind::Record));
         let a = p("rect -o shot.png --standalone").unwrap();
@@ -262,8 +531,66 @@ mod tests {
         assert_eq!(p("--update").unwrap().command, Command::Update);
         assert_eq!(p("--settings").unwrap().command, Command::Settings);
         assert_eq!(p("--draw").unwrap().command, Command::Draw);
+        assert_eq!(p("expire").unwrap().command, Command::Expire);
+        assert_eq!(p("windows").unwrap().command, Command::Windows);
+        assert!(p("windows --json").unwrap().json);
+        assert_eq!(p("screens").unwrap().command, Command::Screens);
+        assert_eq!(p("monitors").unwrap().command, Command::Screens);
+        assert_eq!(p("status").unwrap().command, Command::Status);
+        assert_eq!(
+            p("history").unwrap().command,
+            Command::History { clear: false }
+        );
+        assert_eq!(
+            p("history clear").unwrap().command,
+            Command::History { clear: true }
+        );
+        assert_eq!(
+            p("lifetime").unwrap().command,
+            Command::Lifetime(LifetimeCmd::Show)
+        );
+        assert_eq!(
+            p("lifetime set 45s").unwrap().command,
+            Command::Lifetime(LifetimeCmd::Set(45))
+        );
+        assert_eq!(
+            p("lifetime default on").unwrap().command,
+            Command::Lifetime(LifetimeCmd::Default(true))
+        );
+        assert_eq!(
+            p("lifetime file off").unwrap().command,
+            Command::Lifetime(LifetimeCmd::File(false))
+        );
+        assert_eq!(
+            p("lifetime clipboard on").unwrap().command,
+            Command::Lifetime(LifetimeCmd::Clipboard(true))
+        );
         let a = p("--daemon --updated").unwrap();
         assert!(a.updated && a.command == Command::Daemon);
+    }
+
+    #[test]
+    fn timed_command_and_overrides_parse() {
+        let r = snip("timed");
+        assert!(r.timed && r.lifetime.is_none());
+
+        let r = snip("timed 45s --keep-file --clear-clipboard");
+        assert_eq!(
+            (r.timed, r.lifetime, r.delete_file, r.clear_clipboard),
+            (true, Some(45), Some(false), Some(true))
+        );
+
+        let r = snip("timed window -c");
+        assert_eq!(
+            (r.timed, r.lifetime, r.mode, r.quick),
+            (true, None, Some(Mode::Window), Some(true))
+        );
+
+        let r = snip("timed 2m --delete-file --keep-clipboard");
+        assert_eq!(
+            (r.lifetime, r.delete_file, r.clear_clipboard),
+            (Some(120), Some(true), Some(false))
+        );
     }
 
     #[test]
@@ -274,5 +601,32 @@ mod tests {
         assert!(p("--frobnicate").is_err());
         assert!(p("--autostart maybe").is_err());
         assert!(p("freeform --record").is_err());
+        assert!(p("lifetime set 0").is_err());
+        assert!(p("lifetime bogus").is_err());
+        assert!(p("--region 10,20,0,50").is_err());
+        assert!(p("--fps 999").is_err());
+        assert!(p("--audio stereo").is_err());
+        assert!(p("--format webp").is_err());
+    }
+
+    #[test]
+    fn targeted_capture_and_recording_flags_parse() {
+        let a = p("--window Firefox --lifetime 30s --upload").unwrap();
+        assert_eq!(a.window.as_deref(), Some("Firefox"));
+        assert!(a.upload && a.is_headless());
+
+        let a = p("record --screen 1 --duration 15s --fps 60 --audio system --format mp4").unwrap();
+        assert_eq!(a.screen.as_deref(), Some("1"));
+        assert_eq!(a.duration, Some(15));
+        assert_eq!(a.fps, Some(60));
+        assert_eq!(a.audio.as_deref(), Some("system"));
+        assert_eq!(a.format.as_deref(), Some("mp4"));
+        assert!(a.is_headless());
+
+        let a = p("--region 100,200,800,600").unwrap();
+        assert_eq!(a.region, Some(RectI::new(100, 200, 800, 600)));
+
+        let a = p("--region 800x600+100-50").unwrap();
+        assert_eq!(a.region, Some(RectI::new(100, -50, 800, 600)));
     }
 }
