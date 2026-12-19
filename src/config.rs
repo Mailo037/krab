@@ -21,6 +21,8 @@ pub struct Config {
     pub hotkey_draw: String,
     /// Global hotkey that takes every drawing off the live screen.
     pub hotkey_clear_drawings: String,
+    /// Global hotkey that opens the settings window.
+    pub hotkey_settings: String,
     /// Stay in the tray / menu bar after the first snip, so the next one
     /// opens instantly and the hotkeys work.
     pub run_in_background: bool,
@@ -109,6 +111,7 @@ impl Default for Config {
             hotkey_text: default_hotkey_text().into(),
             hotkey_draw: default_hotkey_draw().into(),
             hotkey_clear_drawings: default_hotkey_clear_drawings().into(),
+            hotkey_settings: default_hotkey_settings().into(),
             run_in_background: true,
             default_mode: "rect".into(),
             after_capture: "edit".into(),
@@ -133,7 +136,7 @@ impl Default for Config {
             record_clicks: false,
             record_encoder: "auto".into(),
             color_format: "hex".into(),
-            translate_language: "de".into(),
+            translate_language: "en".into(),
             settings_rail: false,
             captures_view: "grid".into(),
             captures_size: 140,
@@ -211,6 +214,14 @@ fn default_hotkey_record() -> &'static str {
     }
 }
 
+fn default_hotkey_settings() -> &'static str {
+    if cfg!(target_os = "macos") {
+        ""
+    } else {
+        "Alt+Shift+K"
+    }
+}
+
 impl Config {
     /// Write the configuration to its file.
     pub fn save(&self) -> std::io::Result<PathBuf> {
@@ -271,7 +282,7 @@ impl Config {
         self.translate_language = crate::ocr::LANGUAGES
             .iter()
             .find(|(code, _)| code.eq_ignore_ascii_case(language))
-            .map_or("de", |(code, _)| code)
+            .map_or("en", |(code, _)| code)
             .into();
         if self.captures_view != "list" {
             self.captures_view = "grid".into();
@@ -317,7 +328,7 @@ impl Config {
              # record_audio:    off | system | mic | both (MP4 recordings)\n\
              # record_encoder:  auto (graphics card when possible) | software\n\
              # color_format:    hex | rgb | hsl (what the colour picker copies)\n\
-             # translate_language: de | en | fr | es | zh-CN ... (what text is translated to)\n\
+             # translate_language: en | de | fr | es | zh-CN ... (what text is translated to)\n\
              # toast_position:  top-left | top-center | top-right | bottom-left | bottom-center | bottom-right\n\
              # toast_size:      small | medium | large (how big notifications are)\n\
              # frame_colors:   two colours for the background of framed snips\n\

@@ -17,10 +17,11 @@ pub enum Slot {
     Text,
     Draw,
     ClearDrawings,
+    Settings,
 }
 
 /// How many shortcuts Krab offers.
-pub const SLOTS: usize = 7;
+pub const SLOTS: usize = 8;
 
 /// The registration result of every slot, in [`Slot::ALL`] order.
 pub type Statuses = [Status; SLOTS];
@@ -34,6 +35,7 @@ impl Slot {
         Slot::Text,
         Slot::Draw,
         Slot::ClearDrawings,
+        Slot::Settings,
     ];
 
     pub fn label(self) -> &'static str {
@@ -45,6 +47,7 @@ impl Slot {
             Slot::Text => "Copy text from screen",
             Slot::Draw => "Draw on the screen",
             Slot::ClearDrawings => "Remove drawings from the screen",
+            Slot::Settings => "Open settings",
         }
     }
 
@@ -57,6 +60,7 @@ impl Slot {
             Slot::Text => &cfg.hotkey_text,
             Slot::Draw => &cfg.hotkey_draw,
             Slot::ClearDrawings => &cfg.hotkey_clear_drawings,
+            Slot::Settings => &cfg.hotkey_settings,
         }
     }
 
@@ -69,6 +73,7 @@ impl Slot {
             Slot::Text => cfg.hotkey_text = spec,
             Slot::Draw => cfg.hotkey_draw = spec,
             Slot::ClearDrawings => cfg.hotkey_clear_drawings = spec,
+            Slot::Settings => cfg.hotkey_settings = spec,
         }
     }
 }

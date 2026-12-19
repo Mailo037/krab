@@ -3567,6 +3567,7 @@ impl ApplicationHandler<UserEvent> for App {
                     },
                     Some(Slot::Draw) => return self.toggle_sketch(el),
                     Some(Slot::ClearDrawings) => return self.clear_drawings(),
+                    Some(Slot::Settings) => return self.open_settings(el),
                     Some(Slot::Snip | Slot::SnipAlt) => Request::default(),
                     None => return,
                 };

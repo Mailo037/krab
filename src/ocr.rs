@@ -16,8 +16,8 @@ pub struct Word {
 
 /// What text can be translated to: Google's language code and the name.
 pub const LANGUAGES: [(&str, &str); 33] = [
-    ("de", "German"),
     ("en", "English"),
+    ("de", "German"),
     ("fr", "French"),
     ("es", "Spanish"),
     ("it", "Italian"),
@@ -56,7 +56,7 @@ pub fn language_name(code: &str) -> &'static str {
     LANGUAGES
         .iter()
         .find(|(c, _)| *c == code)
-        .map_or("German", |(_, name)| name)
+        .map_or("English", |(_, name)| name)
 }
 
 /// A translated OCR line and its position in the selected image.
@@ -141,8 +141,8 @@ pub fn extract_text(img: &Image) -> Result<String, String> {
     Ok(lines_to_text(&recognize(img)?).trim().to_owned())
 }
 
-/// Translate the lines of text in `img` with Google Translate, keeping where
-/// each line is, so the translation can be put in its place.
+/// Translate the lines of text in `img`, keeping where each line is so the
+/// translation can be put in its place.
 pub fn translate_lines(img: &Image, language: &str) -> Result<Vec<Translation>, String> {
     let lines: Vec<Translation> = recognize(img)?
         .iter()
@@ -156,13 +156,8 @@ pub fn translate_lines(img: &Image, language: &str) -> Result<Vec<Translation>, 
     if lines.is_empty() {
         return Ok(lines);
     }
-    // All lines in one request: quicker, and they are understood together.
     let source: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
-    let answer = translate_text(&source.join("\n"), language)?;
-    let translated: Vec<&str> = answer.trim_end().split('\n').collect();
-    if translated.len() != lines.len() {
-        return Err("Google Translate mixed up the lines. Try a smaller area.".into());
-    }
+    let translated = translate_batch(&source, language)?;
     Ok(lines
         .into_iter()
         .zip(translated)
@@ -173,7 +168,34 @@ pub fn translate_lines(img: &Image, language: &str) -> Result<Vec<Translation>, 
         .collect())
 }
 
-fn translate_text(text: &str, language: &str) -> Result<String, String> {
+/// Try Google Translate first; if it rate-limits or fails, fall back to
+/// MyMemory so translation keeps working without an API key.
+fn translate_batch(lines: &[&str], language: &str) -> Result<Vec<String>, String> {
+    let google_err = match translate_google(&lines.join("\n"), language) {
+        Ok(answer) => {
+            let translated: Vec<String> = answer
+                .trim_end()
+                .split('\n')
+                .map(|s| s.to_string())
+                .collect();
+            if translated.len() == lines.len() {
+                return Ok(translated);
+            }
+            "Google Translate mixed up the lines. Try a smaller area.".to_string()
+        }
+        Err(e) => e,
+    };
+
+    translate_mymemory_lines(lines, language).map_err(|fallback_err| {
+        if google_err.contains("rate-limited") {
+            format!("{google_err}; fallback also failed ({fallback_err})")
+        } else {
+            google_err
+        }
+    })
+}
+
+fn translate_google(text: &str, language: &str) -> Result<String, String> {
     use std::io::Write;
     use std::process::Stdio;
     let url = format!(
@@ -183,10 +205,10 @@ fn translate_text(text: &str, language: &str) -> Result<String, String> {
     // The text goes through the pipe: command lines have a length limit and
     // are visible to other programs.
     let mut child = crate::update::curl()
-        .args(["--max-time", "20", "--data-binary", "@-", &url])
+        .args(["--max-time", "15", "--data-binary", "@-", &url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Translation needs curl: {e}"))?;
     let body = format!("q={}", crate::output::url_encode(text));
@@ -197,9 +219,128 @@ fn translate_text(text: &str, language: &str) -> Result<String, String> {
         .write_all(body.as_bytes());
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() || sent.is_err() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("429") {
+            return Err("Google Translate rate-limited this request".into());
+        }
         return Err("Could not reach Google Translate".into());
     }
     parse_translation(&out.stdout)
+}
+
+/// MyMemory caps each query at 500 characters, so lines are grouped into
+/// smaller batches.
+const MYMEMORY_MAX_CHARS: usize = 450;
+
+fn chunk_lines<'a>(lines: &[&'a str], max_chars: usize) -> Vec<Vec<&'a str>> {
+    let mut chunks: Vec<Vec<&'a str>> = Vec::new();
+    let mut current: Vec<&'a str> = Vec::new();
+    let mut current_len = 0usize;
+    for &line in lines {
+        let line_len = line.chars().count();
+        let added = if current.is_empty() {
+            line_len
+        } else {
+            line_len + 1
+        };
+        if !current.is_empty() && current_len + added > max_chars {
+            chunks.push(current);
+            current = vec![line];
+            current_len = line_len;
+        } else {
+            current.push(line);
+            current_len += added;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn translate_mymemory_lines(lines: &[&str], language: &str) -> Result<Vec<String>, String> {
+    let mut result = Vec::with_capacity(lines.len());
+    for chunk in chunk_lines(lines, MYMEMORY_MAX_CHARS) {
+        let answer = translate_mymemory_text(&chunk.join("\n"), language)?;
+        let translated: Vec<String> = answer
+            .trim_end()
+            .split('\n')
+            .map(|s| s.to_string())
+            .collect();
+        if translated.len() == chunk.len() {
+            result.extend(translated);
+        } else if chunk.len() > 1 {
+            for &line in &chunk {
+                result.push(translate_mymemory_text(line, language)?);
+            }
+        } else {
+            result.push(answer.replace('\n', " "));
+        }
+    }
+    Ok(result)
+}
+
+fn translate_mymemory_text(text: &str, language: &str) -> Result<String, String> {
+    if text.chars().count() <= MYMEMORY_MAX_CHARS {
+        return translate_mymemory_request(text, language);
+    }
+    // Split an unusually long single line on whitespace so it fits MyMemory's
+    // 500-character query limit.
+    let mut parts = Vec::new();
+    let mut piece = String::new();
+    for word in text.split_whitespace() {
+        let next_len = if piece.is_empty() {
+            word.chars().count()
+        } else {
+            piece.chars().count() + 1 + word.chars().count()
+        };
+        if !piece.is_empty() && next_len > MYMEMORY_MAX_CHARS {
+            parts.push(translate_mymemory_request(&piece, language)?);
+            piece.clear();
+        }
+        if !piece.is_empty() {
+            piece.push(' ');
+        }
+        piece.push_str(word);
+    }
+    if !piece.is_empty() {
+        parts.push(translate_mymemory_request(&piece, language)?);
+    }
+    Ok(parts.join(" "))
+}
+
+fn translate_mymemory_request(text: &str, language: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = crate::update::curl()
+        .args([
+            "--max-time",
+            "15",
+            "--get",
+            "--data-binary",
+            "@-",
+            "https://api.mymemory.translated.net/get",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Translation needs curl: {e}"))?;
+    let body = format!(
+        "q={}&langpair=Autodetect%7C{}",
+        crate::output::url_encode(text),
+        crate::output::url_encode(language)
+    );
+    let sent = child
+        .stdin
+        .take()
+        .ok_or("Could not talk to curl")?
+        .write_all(body.as_bytes());
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() || sent.is_err() {
+        return Err("Could not reach MyMemory".into());
+    }
+    parse_mymemory(&out.stdout)
 }
 
 /// The answer is nested lists; the first holds [translated, original, ...]
@@ -215,6 +356,32 @@ fn parse_translation(answer: &[u8]) -> Result<String, String> {
         .collect();
     if text.is_empty() {
         return Err("Google Translate returned no text".into());
+    }
+    Ok(text)
+}
+
+fn parse_mymemory(answer: &[u8]) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(answer).map_err(|_| "MyMemory gave no usable answer")?;
+    if value["quotaFinished"].as_bool() == Some(true) {
+        return Err("MyMemory daily translation limit reached".into());
+    }
+    let status_ok = value["responseStatus"].as_u64() == Some(200)
+        || value["responseStatus"].as_str() == Some("200");
+    if !status_ok {
+        let details = value["responseDetails"].as_str().unwrap_or("").trim();
+        return Err(if details.is_empty() {
+            "MyMemory rejected the translation request".into()
+        } else {
+            format!("MyMemory error: {details}")
+        });
+    }
+    let text = value["responseData"]["translatedText"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    if text.is_empty() {
+        return Err("MyMemory returned no text".into());
     }
     Ok(text)
 }
@@ -350,6 +517,40 @@ mod tests {
         assert_eq!(parse_translation(answer.as_bytes()).unwrap(), "Hallo\nWelt");
         assert!(parse_translation(b"<html>").is_err());
         assert!(parse_translation(b"[[]]").is_err());
+    }
+
+    #[test]
+    fn mymemory_responses_are_parsed_and_errors_rejected() {
+        let ok = r#"{"responseData":{"translatedText":"Hallo Welt"},"quotaFinished":false,"responseStatus":200}"#;
+        assert_eq!(parse_mymemory(ok.as_bytes()).unwrap(), "Hallo Welt");
+
+        let quota = r#"{"responseData":{"translatedText":"MYMEMORY WARNING"},"quotaFinished":true,"responseStatus":429}"#;
+        assert!(parse_mymemory(quota.as_bytes()).is_err());
+
+        let too_long = r#"{"responseData":{"translatedText":"QUERY LENGTH LIMIT EXCEEDED"},"responseDetails":"MAX ALLOWED QUERY : 500 CHARS","responseStatus":"403"}"#;
+        assert!(parse_mymemory(too_long.as_bytes()).is_err());
+
+        assert!(parse_mymemory(b"<html>").is_err());
+    }
+
+    #[test]
+    fn lines_are_chunked_within_character_limit() {
+        let chunks = chunk_lines(&["hello", "world", "good morning", "bye"], 12);
+        assert_eq!(
+            chunks,
+            vec![vec!["hello", "world"], vec!["good morning"], vec!["bye"]]
+        );
+
+        let single_long = chunk_lines(&["a very long single line"], 5);
+        assert_eq!(single_long, vec![vec!["a very long single line"]]);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_translate_falls_back_when_needed() {
+        let out = translate_batch(&["Hello world", "Good morning"], "de").unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|s| !s.trim().is_empty()));
     }
 
     #[test]

@@ -94,7 +94,7 @@ Everything the Windows Snipping Tool does day to day, plus a few things it does 
 | See all snips and recordings as a grid or list: open, edit, copy or delete them | yes (tray > *Captures*, or the settings; `Ctrl` + wheel makes the pictures bigger) |
 | Edit a finished picture in a window you can move, resize and make full screen, and take new snips meanwhile; it asks before it throws changes away | yes |
 | Edit a snip again later, or pick another window or screen from that moment | beta - switch on *Full captures* in the settings |
-| Translate text in a snip, right where it stands | yes - uses Google Translate, needs `curl` |
+| Translate text in a snip, right where it stands | yes - uses Google Translate (with MyMemory fallback), needs `curl` |
 | Search a snip with Google Lens | yes - opens the page with the snip on the clipboard |
 | Text extraction (OCR) and QR codes | yes - see notes below |
 | Copy text from screen: select an area, its text is on the clipboard | yes (`Alt+Shift+T`, `krab --text`) |
@@ -152,8 +152,8 @@ opens instantly. Click the icon for a snip, or open its menu for everything else
 Turn on *Start when I log in* in the settings to have it there right away.
 
 **Windows** - the shortcuts are `PrintScreen` and `Alt+Shift+S` for a snip, `Alt+PrintScreen` for the active
-window, `Alt+Shift+V` for a recording, `Alt+Shift+D` to draw on the screen and
-`Alt+Shift+C` to remove the drawings.
+window, `Alt+Shift+V` for a recording, `Alt+Shift+D` to draw on the screen,
+`Alt+Shift+C` to remove the drawings and `Alt+Shift+K` to open the settings.
 Windows 11 puts new tray icons into the overflow menu (the `^` arrow); drag Krab onto the taskbar to keep it in
 sight. If Windows opens its own Snipping Tool on `PrintScreen`, the settings window offers to turn that off.
 
@@ -167,7 +167,7 @@ the *AppIndicator* extension. Shortcuts set in Krab's settings work on X11. Wayl
 register shortcuts, so there bind the `krab` command (or `krab --record`) to a key in your desktop's keyboard
 settings. Screen capture on Wayland uses PipeWire 1.0 or newer.
 
-**Translation** sends the text found in the selected area to Google Translate. Nothing is sent until you choose
+**Translation** sends the text found in the selected area to Google Translate (falling back to MyMemory if Google rate-limits the request). Nothing is sent until you choose
 *Translate*.
 
 **Text extraction** uses the OCR engine built into Windows. On macOS and Linux it calls

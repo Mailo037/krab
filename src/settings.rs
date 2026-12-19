@@ -509,6 +509,7 @@ impl Settings {
             shortcuts[1].push(Row::Shortcut(Slot::Draw));
             shortcuts[1].push(Row::Shortcut(Slot::ClearDrawings));
         }
+        shortcuts[1].push(Row::Shortcut(Slot::Settings));
         let uses_print = Slot::ALL
             .iter()
             .any(|s| s.get(&self.cfg).eq_ignore_ascii_case("PrintScreen"));
@@ -1595,6 +1596,7 @@ mod tests {
             [
                 Status::Active,
                 Status::Taken,
+                Status::Off,
                 Status::Off,
                 Status::Off,
                 Status::Off,
