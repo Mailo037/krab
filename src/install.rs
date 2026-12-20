@@ -309,9 +309,27 @@ mod imp {
         }
     }
 
+    // PATHEXT resolves krab.com before krab.exe. Shortcuts keep targeting the GUI.
+    fn install_launcher(dir: &Path) -> std::io::Result<()> {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/krab.com"));
+        let path = dir.join("krab.com");
+        if std::fs::read(&path).is_ok_and(|current| current == bytes) {
+            return Ok(());
+        }
+        let tmp = dir.join(format!("krab-{}.tmp", std::process::id()));
+        std::fs::write(&tmp, bytes)?;
+        if path.exists() {
+            let old = dir.join("krab.com.old");
+            let _ = std::fs::remove_file(&old);
+            std::fs::rename(&path, old)?;
+        }
+        std::fs::rename(tmp, path)
+    }
+
     pub fn install(src: &Path, dst: &Path) -> Result<(), String> {
         copy_over(src, dst)?;
         let dir = dst.parent().unwrap_or(dst);
+        install_launcher(dir).map_err(|e| format!("Console launcher: {e}"))?;
         let exe = dst.display().to_string();
         if let Some(lnk) = shortcut() {
             create_shortcut(dst, &lnk).map_err(|e| format!("Start menu entry: {e}"))?;
@@ -335,6 +353,7 @@ mod imp {
     pub fn refresh() {
         set_sz("DisplayVersion", env!("CARGO_PKG_VERSION"));
         if let Some(dir) = installed_exe().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            let _ = install_launcher(&dir);
             update_user_path(&dir, true);
         }
     }

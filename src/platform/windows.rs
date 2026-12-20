@@ -88,6 +88,21 @@ pub fn attach_console() {
     }
 }
 
+/// Release the waiting console process before entering a persistent tray loop.
+pub fn release_launcher() {
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    if let Ok(name) = std::env::var("KRAB_CONSOLE_EVENT") {
+        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+        unsafe {
+            let event = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
+            if !event.is_null() {
+                SetEvent(event);
+                CloseHandle(event);
+            }
+        }
+    }
+}
+
 /// Move a file to the recycle bin.
 pub fn trash(path: &std::path::Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;

@@ -100,8 +100,9 @@ OPTIONS:
     -o, --output <FILE>        also save the result to FILE (png, jpg, bmp, gif)
     -t, --text                 copy the text in the selected area
         --scroll               scrolling capture of the selected area
-        --now                  capture the full screen (with --active: the active
+    -n, --now                  capture the full screen (with --active: the active
                                window) right now, no overlay
+        --color, --no-color    enable or disable terminal colors
         --standalone           do not reuse the background instance
 
 BACKGROUND INSTANCE:
@@ -114,13 +115,21 @@ BACKGROUND INSTANCE:
         --uninstall            remove the installed app
 ```
 
+On Windows, use `krab` in PowerShell or Command Prompt. The installed
+`krab.com` launcher waits for command output and returns the exit code.
+Desktop shortcuts still launch `krab.exe` directly.
+
+`krab -n`, `krab -now`, `krab now` and `krab --now` take the same immediate
+screenshot. Piping the result gives the saved path alone. Use `--json` for
+capture details. Colors are disabled for pipes, JSON, `NO_COLOR` and `TERM=dumb`.
+
 Examples:
 
 ```sh
 krab                      # drag an area, annotate, press Enter to copy
 krab window --copy        # click a window, it is on the clipboard immediately
 krab --active             # the window you are working in, ready to annotate
-krab full --now -o a.png  # scripted full-screen capture, no UI at all
+krab -n -o a.png           # scripted full-screen capture, no UI at all
 krab --active --now -o w.png  # the same for the active window
 krab --delay 5            # five seconds to open that menu first
 krab --record             # choose an area and record it

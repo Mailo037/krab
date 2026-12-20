@@ -4,6 +4,27 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icon.ico");
 
+    // Ship the console entry point inside the single-file Windows download.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=windows/launcher.rs");
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let status = std::process::Command::new(std::env::var_os("RUSTC").unwrap())
+            .args([
+                "--edition=2021",
+                "-Copt-level=s",
+                "-Cpanic=abort",
+                "-Cstrip=symbols",
+                "--target",
+            ])
+            .arg(std::env::var_os("TARGET").unwrap())
+            .arg("windows/launcher.rs")
+            .arg("-o")
+            .arg(out.join("krab.com"))
+            .status()
+            .expect("build Windows console launcher");
+        assert!(status.success(), "Windows console launcher failed to build");
+    }
+
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         const MANIFEST_TEMPLATE: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

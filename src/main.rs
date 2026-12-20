@@ -2,6 +2,9 @@
 // from a hotkey or the Start menu.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod terminal;
+use terminal as term;
+
 use krab::app::{self, Launch, UserEvent};
 use krab::cli::{self, Args, Command, LifetimeCmd};
 use krab::config::Config;
@@ -19,13 +22,14 @@ static RESTART: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::n
 
 fn main() -> ExitCode {
     trace::init();
+    term::init();
     platform::init_process();
 
     let args = match cli::parse(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(e) => {
             platform::attach_console();
-            eprintln!("krab: {e}");
+            term::error(&e);
             return ExitCode::from(2);
         }
     };
@@ -40,20 +44,20 @@ fn main() -> ExitCode {
     let result = match args.command.clone() {
         Command::Help => {
             platform::attach_console();
-            println!("{}", cli::HELP);
+            term::help(cli::HELP);
             Ok(())
         }
         Command::Version => {
             platform::attach_console();
-            println!("krab {}", env!("CARGO_PKG_VERSION"));
+            term::line(term::title(concat!("krab ", env!("CARGO_PKG_VERSION"))));
             Ok(())
         }
         Command::HoldClipboard { kind, path } => hold_clipboard(&kind, &path),
         Command::Quit => {
             platform::attach_console();
             match ipc::send(&Message::Quit) {
-                Ok(()) => println!("Krab stopped."),
-                Err(_) => println!("Krab is not running in the background."),
+                Ok(()) => term::line(term::state(true, "Krab stopped.")),
+                Err(_) => term::line(term::state(false, "Krab is not running in the background.")),
             }
             Ok(())
         }
@@ -62,7 +66,7 @@ fn main() -> ExitCode {
             Config::ensure_file()
                 .map_err(|e| e.to_string())
                 .map(|path| {
-                    println!("{}", path.display());
+                    term::result("Config:", path.display());
                     output::open_path(&path);
                 })
         }
@@ -77,7 +81,13 @@ fn main() -> ExitCode {
         Command::Update => run_update(&args),
         Command::Install => {
             platform::attach_console();
-            install_and_start().map(|exe| println!("Installed to {}", exe.display()))
+            install_and_start().map(|exe| {
+                term::line(format_args!(
+                    "{} {}",
+                    term::state(true, "Installed to"),
+                    exe.display()
+                ))
+            })
         }
         Command::Uninstall => uninstall_app(),
         Command::Daemon => {
@@ -92,7 +102,10 @@ fn main() -> ExitCode {
             }
             if ipc::send(&Message::Ping).is_ok() {
                 platform::attach_console();
-                println!("Krab is already running in the background.");
+                term::line(term::state(
+                    true,
+                    "Krab is already running in the background.",
+                ));
                 Ok(())
             } else {
                 run_app(
@@ -163,8 +176,8 @@ fn main() -> ExitCode {
         Command::Expire => {
             platform::attach_console();
             match ipc::send(&Message::Expire) {
-                Ok(()) => println!("Expired all pending timed snips."),
-                Err(_) => println!("Krab is not running in the background."),
+                Ok(()) => term::line(term::state(true, "Expired all pending timed snips.")),
+                Err(_) => term::line(term::state(false, "Krab is not running in the background.")),
             }
             Ok(())
         }
@@ -193,7 +206,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             platform::attach_console();
-            eprintln!("krab: {e}");
+            term::error(&e);
             ExitCode::FAILURE
         }
     }
@@ -329,6 +342,8 @@ fn uninstall_app() -> Result<(), String> {
 /// new version as the background instance.
 fn run_app(cfg: Config, launch: Launch) -> Result<(), String> {
     if launch.daemon {
+        #[cfg(windows)]
+        platform::release_launcher();
         restart_after_crash(cfg.restart_on_crash);
     }
     app::run(cfg, launch)?;
@@ -433,9 +448,12 @@ fn run_update(args: &Args) -> Result<(), String> {
     println!("Checking for updates...");
     update::mark_checked();
     match update::check_and_install()? {
-        Outcome::UpToDate(v) => println!("Krab {v} is the newest version."),
+        Outcome::UpToDate(v) => term::line(term::state(
+            true,
+            &format!("Krab {v} is the newest version."),
+        )),
         Outcome::Updated { from, to, exe } => {
-            println!("Updated Krab {from} -> {to}.");
+            term::line(term::state(true, &format!("Updated Krab {from} -> {to}.")));
             if restart_running_daemon(&exe) {
                 println!("A running Krab from this location restarts into the new version.");
             }
@@ -527,7 +545,7 @@ fn capture_now(args: &Args, req: &Request) -> Result<(), String> {
                 .unwrap_or_default()
             );
         } else {
-            println!("{url}");
+            term::result("Uploaded:", url);
         }
         return Ok(());
     }
@@ -555,7 +573,9 @@ fn capture_now(args: &Args, req: &Request) -> Result<(), String> {
             .unwrap_or_default()
         );
     } else if let Some(path) = &saved {
-        println!("{}", path.display());
+        term::result("Saved:", path.display());
+    } else if token.is_some() && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        term::line(term::state(true, "Copied to clipboard."));
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
@@ -751,7 +771,7 @@ fn record_headless(args: &Args, req: &Request, cfg: &Config) -> Result<(), Strin
             .unwrap_or_default()
         );
     } else {
-        println!("{}", path.display());
+        term::result("Saved:", path.display());
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
@@ -806,12 +826,20 @@ fn run_windows(json: bool) -> Result<(), String> {
         println!("No visible windows found.");
         return Ok(());
     }
-    println!("  {:<10} {:<11} {:<11} TITLE", "ID", "SIZE", "POS");
+    term::line(term::title(&format!(
+        "  {:<10} {:<11} {:<11} TITLE",
+        "ID", "SIZE", "POS"
+    )));
     for w in &windows {
         let mark = if active == Some(w.id) { "*" } else { " " };
         let size = format!("{}x{}", w.rect.w, w.rect.h);
         let pos = format!("{},{}", w.rect.x, w.rect.y);
-        println!("{mark} {:<10} {:<11} {:<11} {}", w.id, size, pos, w.title);
+        term::line(format_args!(
+            "{} {} {size:<11} {pos:<11} {}",
+            term::state(true, mark),
+            term::accent(&format!("{:<10}", w.id)),
+            w.title.replace(char::is_control, " ")
+        ));
     }
     Ok(())
 }
@@ -843,17 +871,18 @@ fn run_screens(json: bool) -> Result<(), String> {
         );
         return Ok(());
     }
-    println!(
+    term::line(term::title(&format!(
         "  {:<5} {:<11} {:<11} {:<6} NAME",
         "IDX", "SIZE", "POS", "SCALE"
-    );
+    )));
     for (i, s) in shots.iter().enumerate() {
         let mark = if s.primary { "*" } else { " " };
         let size = format!("{}x{}", s.w, s.h);
         let pos = format!("{},{}", s.native.x, s.native.y);
         println!(
-            "{mark} {:<5} {:<11} {:<11} {:<6} {}",
-            i,
+            "{} {} {:<11} {:<11} {:<6} {}",
+            term::state(true, mark),
+            term::accent(&format!("{i:<5}")),
             size,
             pos,
             format!("{:.2}x", s.scale),
@@ -868,7 +897,11 @@ fn run_history(clear: bool, json: bool) -> Result<(), String> {
     platform::attach_console();
     if clear {
         krab::history::clear();
-        println!("History cleared.");
+        if json {
+            term::line(serde_json::json!({"cleared": true}));
+        } else {
+            term::line(term::state(true, "History cleared."));
+        }
         return Ok(());
     }
     let entries = krab::history::list();
@@ -895,7 +928,12 @@ fn run_history(clear: bool, json: bool) -> Result<(), String> {
         return Ok(());
     }
     for (i, e) in entries.iter().take(25).enumerate() {
-        println!("{:>2}. {}  {}", i + 1, e.label(), e.path.display());
+        term::line(format_args!(
+            "{} {}  {}",
+            term::accent(&format!("{:>2}.", i + 1)),
+            e.label(),
+            e.path.display()
+        ));
     }
     Ok(())
 }
@@ -931,30 +969,39 @@ fn run_status(json: bool) -> Result<(), String> {
         return Ok(());
     }
     let on_off = |b: bool| if b { "on" } else { "off" };
-    println!("Krab {}", env!("CARGO_PKG_VERSION"));
-    println!(
-        "Daemon:             {}",
-        if daemon { "running" } else { "not running" }
+    term::line(term::title(concat!("Krab ", env!("CARGO_PKG_VERSION"))));
+    term::row(
+        "Daemon:",
+        term::state(daemon, if daemon { "running" } else { "not running" }),
     );
-    println!("Config:             {}", Config::path().display());
-    println!("Screenshots folder: {}", cfg.save_dir().display());
-    println!("Recordings folder:  {}", cfg.video_dir().display());
-    println!(
-        "Format:             {} (recording: {}, {} fps)",
-        cfg.file_format, cfg.record_format, cfg.record_fps
+    term::row("Config:", Config::path().display());
+    term::row("Screenshots folder:", cfg.save_dir().display());
+    term::row("Recordings folder:", cfg.video_dir().display());
+    term::row(
+        "Format:",
+        format_args!(
+            "{} (recording: {}, {} fps)",
+            cfg.file_format, cfg.record_format, cfg.record_fps
+        ),
     );
-    println!(
-        "Auto-delete:        {} (default: {}, file: {}, clipboard: {})",
-        krab::lifetime::format_short(cfg.lifetime_seconds),
-        on_off(cfg.lifetime_default),
-        on_off(cfg.lifetime_delete_file),
-        on_off(cfg.lifetime_clear_clipboard),
+    term::row(
+        "Auto-delete:",
+        format_args!(
+            "{} (default: {}, file: {}, clipboard: {})",
+            krab::lifetime::format_short(cfg.lifetime_seconds),
+            on_off(cfg.lifetime_default),
+            on_off(cfg.lifetime_delete_file),
+            on_off(cfg.lifetime_clear_clipboard),
+        ),
     );
-    println!(
-        "Shortcuts:          snip={}, timed={}, record={}",
-        krab::hotkey::display(&cfg.hotkey),
-        krab::hotkey::display(&cfg.hotkey_timed),
-        krab::hotkey::display(&cfg.hotkey_record),
+    term::row(
+        "Shortcuts:",
+        format_args!(
+            "snip={}, timed={}, record={}",
+            krab::hotkey::display(&cfg.hotkey),
+            krab::hotkey::display(&cfg.hotkey_timed),
+            krab::hotkey::display(&cfg.hotkey_record),
+        ),
     );
     Ok(())
 }
@@ -968,18 +1015,18 @@ fn run_lifetime_cmd(sub: LifetimeCmd) -> Result<(), String> {
         LifetimeCmd::Show => {
             let key = krab::hotkey::display(&cfg.hotkey_timed);
             let key = if key.is_empty() { "Not set" } else { &key };
-            println!(
-                "Default lifetime:   {} ({})",
-                krab::lifetime::format_short(cfg.lifetime_seconds),
-                krab::lifetime::format_long(cfg.lifetime_seconds),
+            term::row(
+                "Default lifetime:",
+                format_args!(
+                    "{} ({})",
+                    krab::lifetime::format_short(cfg.lifetime_seconds),
+                    krab::lifetime::format_long(cfg.lifetime_seconds),
+                ),
             );
-            println!("Auto-delete all:    {}", on_off(cfg.lifetime_default));
-            println!("Delete saved file:  {}", on_off(cfg.lifetime_delete_file));
-            println!(
-                "Clear clipboard:    {}",
-                on_off(cfg.lifetime_clear_clipboard)
-            );
-            println!("Timed snip hotkey:  {key}");
+            term::row("Auto-delete all:", on_off(cfg.lifetime_default));
+            term::row("Delete saved file:", on_off(cfg.lifetime_delete_file));
+            term::row("Clear clipboard:", on_off(cfg.lifetime_clear_clipboard));
+            term::row("Timed snip hotkey:", key);
             return Ok(());
         }
         LifetimeCmd::Set(secs) => {

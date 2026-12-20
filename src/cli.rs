@@ -120,7 +120,12 @@ impl Args {
 pub const HELP: &str = "\
 Krab - a lightweight snipping tool that opens in milliseconds
 
-USAGE:
+Examples:
+    krab -n                    capture the current screen now
+    krab -n -a -o app.png      save the active window
+    krab record --duration 10s -o clip.mp4  # record for ten seconds
+
+Usage:
     krab [MODE] [OPTIONS]      take a snip
     krab timed [TIME] [OPTS]   take an auto-deleting snip (default lifetime or TIME)
     krab record [OPTIONS]      record the screen or a specific window/screen/region
@@ -130,21 +135,20 @@ USAGE:
     krab status [--json]       show daemon status and current settings
     krab expire                immediately delete/clear all pending timed snips
     krab lifetime [SUBCMD]     view or configure auto-delete settings
-    krab --draw                draw on the live screen; again: keep the drawing, use
-                               the screen (Windows)
-    krab --daemon              run in the background (tray icon + global hotkey)
+    krab draw                  toggle drawing on the live screen (Windows)
+    krab daemon                run in the background (tray icon + global hotkey)
 
-MODES:
+Modes:
     rect          drag a rectangle (default)
     window        click a window
     full          the whole screen
     freeform      draw any shape
 
-TARGETED / HEADLESS CAPTURE & RECORDING:
+Direct capture and recording:
     -w, --window <TITLE|ID>    capture/record a specific window directly (no overlay)
     -s, --screen <IDX|NAME>    capture/record a specific screen (0, 1, primary, name)
         --region <X,Y,W,H>     capture/record an exact rectangle (or WxH+X+Y)
-        --now                  capture immediately without the overlay
+    -n, --now                  capture immediately without the overlay
         --duration <TIME>      record for TIME (e.g. 10s, 1m) and stop automatically
         --fps <N>              recording frame rate (1-60)
         --audio <SRC>          recording sound: off | system | mic | both
@@ -152,7 +156,7 @@ TARGETED / HEADLESS CAPTURE & RECORDING:
         --upload               upload captured image to tmpfiles.org and print URL
         --json                 machine-readable JSON output
 
-OPTIONS:
+Options:
     -a, --active               start with the active window selected
     -d, --delay <SECONDS>      wait before capturing (menus, hover states...)
     -l, --lifetime <TIME>      auto-delete the capture after TIME (e.g. 30, 5m, 0=off)
@@ -168,14 +172,14 @@ OPTIONS:
     -o, --output <FILE>        also save the result to FILE (png, jpg, bmp, gif, mp4)
         --standalone           do not reuse the background instance
 
-AUTO-DELETE SETTINGS (`krab lifetime`):
+Auto-delete settings (`krab lifetime`):
     krab lifetime                      show current auto-delete settings
     krab lifetime set <TIME>           set default lifetime (e.g. 30s, 2m, 1h)
     krab lifetime default <on|off>     auto-delete every snip by default
     krab lifetime file <on|off>        delete saved file when expired
     krab lifetime clipboard <on|off>   remove from clipboard when expired
 
-BACKGROUND INSTANCE:
+Background and installation:
         --daemon               start it
         --quit                 stop it
         --autostart <on|off>   start Krab when you log in
@@ -185,6 +189,8 @@ BACKGROUND INSTANCE:
         --install              install Krab as an app (and add `krab` to PATH)
         --uninstall            remove the installed app
 
+Output and help:
+        --color, --no-color    enable or disable terminal colors
     -h, --help                 show this help
     -V, --version              show the version
 ";
@@ -279,7 +285,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-h" | "--help" | "help" => command = Some(Command::Help),
+            "-h" | "--help" | "help" => return Ok(out),
             "-V" | "--version" | "version" => command = Some(Command::Version),
             "--daemon" | "daemon" | "--tray" | "tray" => command = Some(Command::Daemon),
             "--quit" | "quit" => command = Some(Command::Quit),
@@ -300,7 +306,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
                 command = Some(Command::History { clear });
             }
             "lifetime" => {
-                let sub = match it.next().as_deref() {
+                let sub = match it.next_if(|v| !v.starts_with('-')).as_deref() {
                     None | Some("show") | Some("status") => LifetimeCmd::Show,
                     Some("set") => {
                         let v = value(&mut it, "lifetime set")?;
@@ -433,8 +439,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
                 out.format = Some(if low == "jpeg" { "jpg".into() } else { low });
             }
             "--upload" => out.upload = true,
+            "--color" | "--no-color" => {}
             "--json" => out.json = true,
-            "--now" => out.now = true,
+            "-n" | "-now" | "--now" | "now" => out.now = true,
             "--standalone" => out.standalone = true,
             "--quiet" => out.quiet = true,
             "--trace" => out.trace = true,
@@ -447,7 +454,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
             }
             other => match Mode::parse(other) {
                 Some(m) if !other.starts_with('-') => req.mode = Some(m),
-                _ => return Err(format!("unknown argument '{other}' (try --help)")),
+                _ => return Err(format!("unknown argument '{other}' (try krab --help)")),
             },
         }
     }
@@ -503,6 +510,15 @@ mod tests {
     fn now_implies_fullscreen() {
         assert_eq!(snip("--now").mode, Some(Mode::Fullscreen));
         assert!(p("--now").unwrap().now);
+        for alias in ["-n", "-now", "now"] {
+            assert_eq!(p(alias), p("--now"));
+            assert_eq!(
+                p(&format!("{alias} -a -o shot.png")),
+                p("--now -a -o shot.png")
+            );
+        }
+        assert_eq!(p("status --no-color"), p("--color status"));
+        assert_eq!(p("lifetime --no-color"), p("lifetime"));
     }
 
     #[test]
@@ -517,6 +533,8 @@ mod tests {
 
     #[test]
     fn subcommands() {
+        assert_eq!(p("help install").unwrap().command, Command::Help);
+        assert_eq!(p("lifetime --help").unwrap().command, Command::Help);
         assert_eq!(p("--daemon").unwrap().command, Command::Daemon);
         assert_eq!(p("--quit").unwrap().command, Command::Quit);
         assert_eq!(

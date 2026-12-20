@@ -40,6 +40,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/krab.exe, README.md, LICENSE dist/
+          Copy-Item target/release/build/krab-*/out/krab.com dist/
+          ./dist/krab.com --version
+          if ($LASTEXITCODE -ne 0) { throw "Console launcher failed" }
           Compress-Archive -Path dist/* -DestinationPath krab-windows-x64.zip
           # The bare executable is what the built-in updater downloads.
           Copy-Item target/release/krab.exe krab-windows-x64.exe
