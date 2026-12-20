@@ -40,7 +40,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/krab.exe, README.md, LICENSE dist/
-          Copy-Item target/release/build/krab-*/out/krab.com dist/
+          rustc --edition=2021 -Copt-level=s -Cpanic=abort -Cstrip=symbols windows/launcher.rs -o dist/krab.com
+          if ($LASTEXITCODE -ne 0) { throw "Console launcher build failed" }
           ./dist/krab.com --version
           if ($LASTEXITCODE -ne 0) { throw "Console launcher failed" }
           Compress-Archive -Path dist/* -DestinationPath krab-windows-x64.zip
