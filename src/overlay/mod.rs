@@ -108,6 +108,8 @@ pub enum Key {
     Delete,
     Left,
     Right,
+    Home,
+    End,
     Up,
     Down,
     Char(char),
@@ -390,8 +392,113 @@ enum Drag {
 struct TextEdit {
     pos: Pt,
     text: String,
+    /// Cursor and selection anchor as byte offsets into `text`.
+    cursor: usize,
+    anchor: usize,
     /// Typing into a callout pointing here.
     tip: Option<Pt>,
+}
+
+impl TextEdit {
+    fn selection(&self) -> (usize, usize) {
+        if self.cursor <= self.anchor {
+            (self.cursor, self.anchor)
+        } else {
+            (self.anchor, self.cursor)
+        }
+    }
+
+    fn replace_selection(&mut self, replacement: &str) {
+        let (start, end) = self.selection();
+        self.text.replace_range(start..end, replacement);
+        self.cursor = start + replacement.len();
+        self.anchor = self.cursor;
+    }
+
+    fn insert(&mut self, text: &str) {
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !filtered.is_empty() {
+            self.replace_selection(&filtered);
+        }
+    }
+
+    fn backspace(&mut self) {
+        let (start, end) = self.selection();
+        if start != end {
+            self.text.replace_range(start..end, "");
+            self.cursor = start;
+            self.anchor = start;
+        } else if start > 0 {
+            let prev = self.text[..start]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i);
+            self.text.replace_range(prev..start, "");
+            self.cursor = prev;
+            self.anchor = prev;
+        }
+    }
+
+    fn delete(&mut self) {
+        let (start, end) = self.selection();
+        if start != end {
+            self.text.replace_range(start..end, "");
+            self.cursor = start;
+            self.anchor = start;
+        } else if start < self.text.len() {
+            let next = start
+                + self.text[start..]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8);
+            self.text.replace_range(start..next, "");
+        }
+    }
+
+    fn move_horizontal(&mut self, right: bool, by_word: bool, extend: bool) {
+        let mut to = self.cursor;
+        if by_word {
+            if right {
+                while to < self.text.len() && !self.text[to..].chars().next().is_some_and(char::is_whitespace) {
+                    to += self.text[to..].chars().next().unwrap().len_utf8();
+                }
+                while to < self.text.len() && self.text[to..].chars().next().is_some_and(char::is_whitespace) {
+                    to += self.text[to..].chars().next().unwrap().len_utf8();
+                }
+            } else {
+                while to > 0 {
+                    let p = self.text[..to].char_indices().next_back().map_or(0, |(i, _)| i);
+                    if !self.text[p..to].chars().next().is_some_and(char::is_whitespace) { break; }
+                    to = p;
+                }
+                while to > 0 {
+                    let p = self.text[..to].char_indices().next_back().map_or(0, |(i, _)| i);
+                    if self.text[p..to].chars().next().is_some_and(char::is_whitespace) { break; }
+                    to = p;
+                }
+            }
+        } else if right {
+            to += self.text[to..].chars().next().map_or(0, char::len_utf8);
+        } else {
+            to = self.text[..to].char_indices().next_back().map_or(0, |(i, _)| i);
+        }
+        if extend {
+            self.cursor = to;
+        } else {
+            let (start, end) = self.selection();
+            self.cursor = if self.cursor != self.anchor {
+                if right { end } else { start }
+            } else { to };
+            self.anchor = self.cursor;
+        }
+    }
+
+    fn move_line_edge(&mut self, end: bool, extend: bool) {
+        let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = self.text[self.cursor..].find('\n').map_or(self.text.len(), |i| self.cursor + i);
+        let to = if end { line_end } else { line_start };
+        if extend { self.cursor = to; } else { self.cursor = to; self.anchor = to; }
+    }
 }
 
 pub struct Overlay {
@@ -411,8 +518,15 @@ pub struct Overlay {
     windows: Vec<Win>,
     /// The same windows at capture resolution.
     captured_windows: Vec<Win>,
-    /// The ones with a title, for the list in window mode.
+    /// Titled windows across the session, grouped by screen.
     apps: Vec<apps::App>,
+    app_screen: usize,
+    grouped_apps: bool,
+    remote_pick: Option<(usize, u64)>,
+    remote_preview: Option<u64>,
+    /// The window shown above its neighbours while browsing the app list.
+    preview: Option<apps::Preview>,
+    preview_job: Option<apps::PreviewJob>,
     icons: apps::Icons,
     /// The marked row of that list, as an index into `apps`.
     app_hover: Option<usize>,
@@ -552,17 +666,25 @@ impl Overlay {
             .map(|(i, w)| apps::App {
                 id: w.id,
                 title: w.title.trim().to_owned(),
+                screen: 0,
+                area: w.rect.intersect(&shot.native).area(),
                 hidden: !crate::capture::shows_somewhere(
                     w.rect,
                     std::slice::from_ref(&shot),
                     &windows[..i],
                 ),
-                icon: None,
+                icon: Arc::default(),
             })
             .collect();
         let color = opts.color;
         Self {
             apps,
+            app_screen: 0,
+            grouped_apps: false,
+            remote_pick: None,
+            remote_preview: None,
+            preview: None,
+            preview_job: None,
             icons: apps::Icons::default(),
             app_hover: None,
             app_scroll: 0.0,
@@ -779,6 +901,9 @@ impl Overlay {
 
     pub fn set_shared(&mut self, s: Shared) {
         if self.ui != s {
+            if self.ui.mode != s.mode || self.ui.kind != s.kind {
+                self.app_hover = None;
+            }
             self.ui = s;
             self.dirty = true;
         }
@@ -853,8 +978,9 @@ impl Overlay {
             .qr_pending
             .as_ref()
             .map(|_| now + Duration::from_millis(32));
-        let icons = matches!(self.icons, apps::Icons::Loading(_)).then_some(frame);
-        flash.into_iter().chain(fade).chain(scan).chain(icons).min()
+        let loading = (matches!(self.icons, apps::Icons::Loading(_)) || self.preview_job.is_some())
+            .then_some(frame);
+        flash.into_iter().chain(fade).chain(scan).chain(loading).min()
     }
 
     /// Once per frozen capture, after the first frame is visible.
@@ -901,6 +1027,7 @@ impl Overlay {
 
     pub fn tick(&mut self) {
         self.poll_icons();
+        self.poll_preview();
         if let Some(rx) = &self.qr_pending {
             match rx.try_recv() {
                 Ok(codes) => {
@@ -1165,18 +1292,30 @@ impl Overlay {
         if !win.covered || self.ui.kind != Kind::Snip || win.full.w <= 0 || win.full.h <= 0 {
             return;
         }
-        let rendered = self.opts.precaptured.as_ref().and_then(|c| c.get(win.id));
-        let Some(img) = rendered.or_else(|| {
-            let grab = self.opts.grab_window?;
-            grab(win.id).map(Arc::new)
+        let preview = self.preview.take().filter(|p| p.win == win);
+        let Some(mut saved) = preview.and_then(|p| p.pixels).or_else(|| {
+            let img = window_image(win.id, self.opts.precaptured.as_ref(), self.opts.grab_window)?;
+            self.window_pixels(win, &img)
         }) else {
             return;
         };
-        let r = win
-            .rect
-            .intersect(&RectI::new(0, 0, self.w as i32, self.h as i32));
-        if r.is_empty() || img.w == 0 || img.h == 0 {
-            return;
+        // Swap in exactly what the preview showed, retaining the original
+        // screen in the same buffer for undo and full captures.
+        let r = win.rect.intersect(&self.bounds().round());
+        let width = r.w as usize;
+        for (row, y) in saved.chunks_exact_mut(width).zip(r.y..r.bottom()) {
+            let start = y as usize * self.w as usize + r.x as usize;
+            self.px[start..start + width].swap_with_slice(row);
+        }
+        self.patch = Some((r, saved));
+        self.screenshot_changed();
+    }
+
+    /// Composite into a separate buffer so hovering never edits the capture.
+    fn window_pixels(&self, win: Win, img: &WindowImage) -> Option<Vec<u32>> {
+        let r = win.rect.intersect(&self.bounds().round());
+        if r.is_empty() || win.full.is_empty() || img.w == 0 || img.h == 0 {
+            return None;
         }
         // Where the window did not draw (rounded corners), the screen shows
         // what lies behind it - unless another window lies there instead.
@@ -1196,29 +1335,37 @@ impl Overlay {
             })
             .collect();
         let iw = img.w as usize;
-        let mut saved = Vec::with_capacity((r.w * r.h) as usize);
+        // Most desktop windows are already at capture resolution. Only
+        // rows with transparent corners need per-pixel compositing then.
+        let start = (r.x - win.full.x) as usize;
+        let native = iw == win.full.w as usize && r.intersect(&win.full) == r;
+        let mut pixels = Vec::with_capacity((r.w * r.h) as usize);
         for y in r.y..r.bottom() {
             let sy = ((y - win.full.y) as i64 * img.h as i64 / win.full.h as i64)
                 .clamp(0, img.h as i64 - 1) as usize;
             let line = &img.px[sy * iw..(sy + 1) * iw];
+            if native {
+                let visible = &line[start..start + r.w as usize];
+                if visible.iter().all(|px| px >> 24 == 255) {
+                    pixels.extend_from_slice(visible);
+                    continue;
+                }
+            }
             let row = y as usize * self.w as usize;
             for x in r.x..r.right() {
                 let sx = ((x - win.full.x) as i64 * img.w as i64 / win.full.w as i64)
                     .clamp(0, img.w as i64 - 1) as usize;
-                let dst = &mut self.px[row + x as usize];
-                saved.push(*dst);
                 let src = line[sx];
                 let behind = if src >> 24 == 255 || !above.iter().any(|a| a.contains(x, y)) {
-                    *dst
+                    self.px[row + x as usize]
                 } else {
                     // Square the corner off with the window's own edge.
                     drawn_inward(line, sx)
                 };
-                *dst = over(src, behind);
+                pixels.push(over(src, behind));
             }
         }
-        self.patch = Some((r, saved));
-        self.screenshot_changed();
+        Some(pixels)
     }
 
     /// `px` was changed in place: what earlier frames showed of it is stale.
@@ -1873,6 +2020,8 @@ impl Overlay {
                 self.text_edit = Some(TextEdit {
                     pos: Pt::new(p.x, p.y - m.line_height / 2.0),
                     text: String::new(),
+                    cursor: 0,
+                    anchor: 0,
                     tip: None,
                 });
             }
@@ -1934,6 +2083,8 @@ impl Overlay {
                     self.text_edit = Some(TextEdit {
                         pos: Pt::new(pos.x, pos.y - m.line_height / 2.0),
                         text: String::new(),
+                        cursor: 0,
+                        anchor: 0,
                         tip: Some(start),
                     });
                     return;
@@ -2244,7 +2395,7 @@ impl Overlay {
 
     pub fn text_input(&mut self, s: &str) {
         if let Some(edit) = &mut self.text_edit {
-            edit.text.extend(s.chars().filter(|c| !c.is_control()));
+            edit.insert(s);
             self.dirty = true;
         }
     }
@@ -2259,17 +2410,31 @@ impl Overlay {
             match menu.input {
                 menu::MenuInput::Languages => match key {
                     Key::Char(c) if !self.mods.ctrl && !c.is_control() => {
-                        menu.search.push(c);
+                        menu.insert_search(&c.to_string());
                         menu.items =
                             menu::language_items(&menu.search, &self.opts.translate_language);
                         menu.hover = (!menu.items.is_empty()).then_some(0);
                         return;
                     }
                     Key::Backspace => {
-                        menu.search.pop();
+                        menu.delete_search(false);
                         menu.items =
                             menu::language_items(&menu.search, &self.opts.translate_language);
                         menu.hover = None;
+                        return;
+                    }
+                    Key::Delete => {
+                        menu.delete_search(true);
+                        menu.items = menu::language_items(&menu.search, &self.opts.translate_language);
+                        menu.hover = None;
+                        return;
+                    }
+                    Key::Left => { menu.move_search(false, self.mods.shift); return; }
+                    Key::Right => { menu.move_search(true, self.mods.shift); return; }
+                    Key::Home => { menu.search_cursor = 0; if !self.mods.shift { menu.search_anchor = 0; } return; }
+                    Key::End => { menu.search_cursor = menu.search.len(); if !self.mods.shift { menu.search_anchor = menu.search_cursor; } return; }
+                    Key::Char(c) if self.mods.ctrl && c.to_ascii_lowercase() == 'a' => {
+                        menu.select_all_search();
                         return;
                     }
                     _ => {}
@@ -2282,7 +2447,7 @@ impl Overlay {
                                 's' | 'm' | 'h' | 'o' | 'f' | 'n' | 'e' | ' '
                             )
                         {
-                            menu.search.push(c);
+                            menu.insert_search(&c.to_string());
                             menu.items = menu::lifetime_items(
                                 &menu.search,
                                 self.ui.lifetime,
@@ -2293,7 +2458,7 @@ impl Overlay {
                         return;
                     }
                     Key::Backspace => {
-                        menu.search.pop();
+                        menu.delete_search(false);
                         menu.items = menu::lifetime_items(
                             &menu.search,
                             self.ui.lifetime,
@@ -2301,6 +2466,20 @@ impl Overlay {
                         );
                         menu.hover =
                             (!menu.search.is_empty() && !menu.items.is_empty()).then_some(0);
+                        return;
+                    }
+                    Key::Delete => {
+                        menu.delete_search(true);
+                        menu.items = menu::lifetime_items(&menu.search, self.ui.lifetime, self.opts.lifetime_default_secs);
+                        menu.hover = None;
+                        return;
+                    }
+                    Key::Left => { menu.move_search(false, self.mods.shift); return; }
+                    Key::Right => { menu.move_search(true, self.mods.shift); return; }
+                    Key::Home => { menu.search_cursor = 0; if !self.mods.shift { menu.search_anchor = 0; } return; }
+                    Key::End => { menu.search_cursor = menu.search.len(); if !self.mods.shift { menu.search_anchor = menu.search_cursor; } return; }
+                    Key::Char(c) if self.mods.ctrl && c.to_ascii_lowercase() == 'a' => {
+                        menu.select_all_search();
                         return;
                     }
                     _ => {}
@@ -2338,14 +2517,38 @@ impl Overlay {
                 Key::Escape => self.commit_text(),
                 Key::Enter if self.mods.shift => {
                     if let Some(e) = &mut self.text_edit {
-                        e.text.push('\n');
+                        e.replace_selection("\n");
                     }
                 }
                 Key::Enter => self.commit_text(),
                 Key::Backspace => {
                     if let Some(e) = &mut self.text_edit {
-                        e.text.pop();
+                        e.backspace();
                     }
+                }
+                Key::Delete => {
+                    if let Some(e) = &mut self.text_edit {
+                        e.delete();
+                    }
+                }
+                Key::Left => {
+                    if let Some(e) = &mut self.text_edit {
+                        e.move_horizontal(false, self.mods.ctrl, self.mods.shift);
+                    }
+                }
+                Key::Right => {
+                    if let Some(e) = &mut self.text_edit {
+                        e.move_horizontal(true, self.mods.ctrl, self.mods.shift);
+                    }
+                }
+                Key::Home => {
+                    if let Some(e) = &mut self.text_edit { e.move_line_edge(false, self.mods.shift); }
+                }
+                Key::End => {
+                    if let Some(e) = &mut self.text_edit { e.move_line_edge(true, self.mods.shift); }
+                }
+                Key::Char(c) if self.mods.ctrl && c.to_ascii_lowercase() == 'a' => {
+                    if let Some(e) = &mut self.text_edit { e.anchor = 0; e.cursor = e.text.len(); }
                 }
                 Key::Char(c) if self.mods.ctrl => self.ctrl_shortcut(c),
                 _ => {}
@@ -2366,6 +2569,7 @@ impl Overlay {
             }
             Key::Left | Key::Right | Key::Up | Key::Down => self.nudge(key),
             Key::Backspace | Key::Delete => self.delete_markup(),
+            Key::Home | Key::End => {}
         }
     }
 
@@ -3107,6 +3311,16 @@ fn handle_cursor(h: Handle) -> CursorKind {
         Handle::Ne | Handle::Sw => CursorKind::ResizeNesw,
         Handle::Nw | Handle::Se => CursorKind::ResizeNwse,
     }
+}
+
+fn window_image(
+    id: u64,
+    cache: Option<&WindowCache>,
+    grab: Option<WindowGrabber>,
+) -> Option<Arc<WindowImage>> {
+    cache
+        .and_then(|c| c.get(id))
+        .or_else(|| grab?(id).map(Arc::new))
 }
 
 /// The nearest fully drawn pixel from `x` towards the middle of `line`.

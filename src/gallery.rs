@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::geom::RectI;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// More than this are not listed.
@@ -30,6 +30,54 @@ pub struct Thumb {
     pub w: u32,
     pub h: u32,
     pub px: Vec<u32>,
+}
+
+/// Window IDs are scoped to a single full capture.
+pub type PartIcons = HashMap<u64, Thumb>;
+
+/// Window handles can be reused. For older captures require an exact title
+/// and, when several windows share it, the original handle as well.
+fn matching_window(windows: &[crate::capture::WinInfo], id: u64, title: &str) -> Option<u64> {
+    if title.is_empty() || title == "Window" {
+        return None;
+    }
+    let mut matching = windows.iter().filter(|w| w.title.trim() == title);
+    let first = matching.next()?;
+    if first.id == id {
+        return Some(id);
+    }
+    let Some(second) = matching.next() else {
+        return Some(first.id);
+    };
+    (second.id == id || matching.any(|w| w.id == id)).then_some(id)
+}
+
+/// Read saved icons off the UI thread. Only consult live windows when an
+/// icon is missing, and enumerate them at most once per capture.
+pub(crate) fn part_icons(dir: &Path, windows: Vec<(u64, String)>) -> PartIcons {
+    let mut live = None;
+    let mut icons = PartIcons::new();
+    for (id, title) in windows {
+        let key = ThumbKey {
+            path: crate::full::icon_path(dir, id),
+            crop: None,
+            big: false,
+        };
+        let icon = thumb(&key).or_else(|| {
+            let current = live.get_or_insert_with(crate::platform::list_windows);
+            let handle = matching_window(current, id, &title)?;
+            let img = crate::capture::window_icon(handle)?;
+            Some(Thumb {
+                w: img.w,
+                h: img.h,
+                px: img.px,
+            })
+        });
+        if let Some(icon) = icon {
+            icons.insert(id, icon);
+        }
+    }
+    icons
 }
 
 /// Which preview: a picture, or part of one.
@@ -189,6 +237,20 @@ pub fn thumb(key: &ThumbKey) -> Option<Thumb> {
 mod tests {
     use super::*;
     use crate::output::Image;
+
+    #[test]
+    fn older_captures_do_not_trust_reused_window_handles_or_ambiguous_titles() {
+        let window = |id, title: &str| crate::capture::WinInfo {
+            id,
+            title: title.into(),
+            rect: RectI::new(0, 0, 100, 100),
+        };
+        let live = [window(1, "Other"), window(2, "Mail"), window(3, "Mail")];
+        assert_eq!(matching_window(&live, 1, "Closed"), None);
+        assert_eq!(matching_window(&live, 1, "Mail"), None);
+        assert_eq!(matching_window(&live, 3, "Mail"), Some(3));
+        assert_eq!(matching_window(&live, 4, "Other"), Some(1));
+    }
 
     #[test]
     fn lists_saved_and_remembered_captures_once() {

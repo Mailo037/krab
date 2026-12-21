@@ -26,6 +26,38 @@ pub struct Color {
     pub a: u8,
 }
 
+/// Draw a small flag badge for a language picker. It stays crisp with the
+/// software renderer and does not depend on an emoji font being installed.
+pub fn draw_language_flag(c: &mut Canvas, code: &str, center: Pt, size: f32) {
+    let r = RectF::new(center.x - size / 2.0, center.y - size * 0.36, size, size * 0.72);
+    let (a, b, d) = match code {
+        "en" => (Color::rgb(20, 54, 120), Color::WHITE, Color::rgb(190, 35, 55)),
+        "de" => (Color::BLACK, Color::rgb(220, 30, 45), Color::rgb(245, 205, 55)),
+        "fr" => (Color::rgb(35, 75, 170), Color::WHITE, Color::rgb(235, 55, 65)),
+        "es" => (Color::rgb(205, 35, 45), Color::rgb(245, 200, 55), Color::rgb(205, 35, 45)),
+        "it" => (Color::rgb(35, 145, 75), Color::WHITE, Color::rgb(220, 45, 50)),
+        "pt" => (Color::rgb(30, 125, 75), Color::rgb(220, 45, 50), Color::rgb(245, 205, 55)),
+        "ja" => (Color::WHITE, Color::rgb(205, 45, 50), Color::WHITE),
+        "ko" => (Color::WHITE, Color::rgb(200, 45, 55), Color::rgb(30, 65, 145)),
+        "zh-CN" => (Color::rgb(220, 35, 45), Color::rgb(245, 205, 55), Color::rgb(220, 35, 45)),
+        "zh-TW" => (Color::rgb(220, 35, 45), Color::rgb(30, 65, 145), Color::WHITE),
+        "nl" => (Color::rgb(190, 35, 50), Color::WHITE, Color::rgb(30, 65, 145)),
+        "pl" => (Color::WHITE, Color::rgb(220, 45, 55), Color::WHITE),
+        "ru" => (Color::WHITE, Color::rgb(40, 75, 160), Color::rgb(220, 45, 55)),
+        "tr" => (Color::rgb(220, 45, 55), Color::WHITE, Color::rgb(220, 45, 55)),
+        "ar" => (Color::rgb(30, 145, 80), Color::WHITE, Color::BLACK),
+        "hi" => (Color::rgb(240, 145, 35), Color::WHITE, Color::rgb(35, 135, 80)),
+        "sv" | "da" | "fi" | "no" => (Color::rgb(35, 90, 175), Color::rgb(235, 195, 50), Color::rgb(35, 90, 175)),
+        "el" => (Color::rgb(35, 85, 165), Color::WHITE, Color::rgb(35, 85, 165)),
+        "uk" => (Color::rgb(45, 125, 205), Color::rgb(245, 205, 55), Color::rgb(45, 125, 205)),
+        "vi" => (Color::rgb(220, 35, 45), Color::rgb(245, 205, 55), Color::rgb(220, 35, 45)),
+        _ => (Color::rgb(80, 95, 125), Color::WHITE, Color::rgb(80, 95, 125)),
+    };
+    c.fill_rrect(r, size * 0.12, a);
+    c.fill_rect(RectF::new(r.x, r.y + r.h / 3.0, r.w, r.h / 3.0), b);
+    c.fill_rect(RectF::new(r.x + r.w * 0.35, r.y, r.w * 0.3, r.h), d);
+}
+
 impl Color {
     pub const WHITE: Color = Color::rgb(255, 255, 255);
     pub const BLACK: Color = Color::rgb(0, 0, 0);
@@ -484,6 +516,12 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    pub fn fill_squircle(&mut self, r: RectF, c: Color) {
+        if let Some(p) = squircle_path(r) {
+            self.fill_path(&p, c);
+        }
+    }
+
     pub fn stroke_rrect(&mut self, r: RectF, radius: f32, width: f32, c: Color) {
         if let Some(p) = rrect_path(r, radius) {
             self.stroke_path(&p, width, c);
@@ -574,6 +612,12 @@ impl<'a> Canvas<'a> {
     pub fn panel(&mut self, r: RectF, radius: f32, s: f32) {
         self.shadow(r, radius, 14.0 * s, 0.55);
         self.fill_rrect(r, radius, theme::PANEL);
+    }
+
+    /// A toolbar: a panel with soft square ends, like its buttons.
+    pub fn bar_panel(&mut self, r: RectF, s: f32) {
+        self.shadow(r, r.h / 2.0, 14.0 * s, 0.55);
+        self.fill_squircle(r, theme::PANEL);
     }
 
     /// Mosaic the area `r` (in canvas space) using pixels from `src`, which
@@ -912,8 +956,24 @@ pub fn rrect_path(r: RectF, radius: f32) -> Option<Path> {
 }
 
 pub fn push_rrect(pb: &mut PathBuilder, r: RectF, rad: f32) {
+    push_rounded(pb, r, rad, 0.447_715_25); // 1 - 0.5522847: a circle
+}
+
+/// A soft square: the corners reach as far as a pill's, but curve less
+/// sharply at the tip, so a square one is round without being a circle.
+pub fn squircle_path(r: RectF) -> Option<Path> {
+    if r.w <= 0.0 || r.h <= 0.0 {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    push_rounded(&mut pb, r, r.w.min(r.h) / 2.0, 0.25);
+    pb.finish()
+}
+
+/// Corners of size `rad` whose curve handles stay `rad * k` from the tip.
+fn push_rounded(pb: &mut PathBuilder, r: RectF, rad: f32, k: f32) {
     let rad = rad.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
-    let k = rad * 0.447_715_25; // 1 - 0.5522847
+    let k = rad * k;
     let (x0, y0, x1, y1) = (r.x, r.y, r.right(), r.bottom());
     pb.move_to(x0 + rad, y0);
     pb.line_to(x1 - rad, y0);

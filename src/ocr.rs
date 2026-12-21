@@ -59,6 +59,47 @@ pub fn language_name(code: &str) -> &'static str {
         .map_or("English", |(_, name)| name)
 }
 
+/// The canonical flag emoji for a language code, useful to consumers that
+/// render text with an emoji-capable font.
+pub fn language_flag(code: &str) -> &'static str {
+    match code {
+        "en" => "🇬🇧",
+        "de" => "🇩🇪",
+        "fr" => "🇫🇷",
+        "es" => "🇪🇸",
+        "it" => "🇮🇹",
+        "pt" => "🇵🇹",
+        "ja" => "🇯🇵",
+        "ko" => "🇰🇷",
+        "zh-CN" => "🇨🇳",
+        "zh-TW" => "🇹🇼",
+        "nl" => "🇳🇱",
+        "pl" => "🇵🇱",
+        "ru" => "🇷🇺",
+        "tr" => "🇹🇷",
+        "ar" => "🇸🇦",
+        "hi" => "🇮🇳",
+        "sv" => "🇸🇪",
+        "da" => "🇩🇰",
+        "no" => "🇳🇴",
+        "fi" => "🇫🇮",
+        "el" => "🇬🇷",
+        "he" => "🇮🇱",
+        "id" => "🇮🇩",
+        "af" => "🇿🇦",
+        "cs" => "🇨🇿",
+        "sk" => "🇸🇰",
+        "uk" => "🇺🇦",
+        "ro" => "🇷🇴",
+        "hu" => "🇭🇺",
+        "bg" => "🇧🇬",
+        "ca" => "🏴󠁥󠁳󠁣󠁴󠁿",
+        "vi" => "🇻🇳",
+        "th" => "🇹🇭",
+        _ => "🌐",
+    }
+}
+
 /// A translated OCR line and its position in the selected image.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Translation {

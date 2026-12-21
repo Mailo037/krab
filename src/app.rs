@@ -55,6 +55,8 @@ pub enum UserEvent {
     Captures(Vec<crate::gallery::Item>, u64),
     /// A preview for the captures page.
     Thumb(crate::gallery::ThumbKey, Option<crate::gallery::Thumb>),
+    /// App icons for the windows in one full capture.
+    PartIcons(PathBuf, crate::gallery::PartIcons),
     /// A capture was read back for editing.
     /// Also the file it was read from, if that is what gets edited.
     EditReady(Box<Result<EditStart, String>>, Option<PathBuf>),
@@ -149,6 +151,7 @@ enum Keep {
     Fresh {
         windows: Vec<WinInfo>,
         cache: Option<WindowCache>,
+        icons: WindowCache,
     },
     /// An old capture is being edited.
     Same {
@@ -455,6 +458,62 @@ fn read_edit(path: &Path, part: Option<crate::full::Part>) -> Result<EditStart, 
     Ok(EditStart::Full { cap, edit, dir })
 }
 
+fn copy_part(image: &Path, crop: Option<RectI>) -> Result<(), String> {
+    let mut img = image::open(image).map_err(|e| e.to_string())?.to_rgba8();
+    if let Some(rect) = crop {
+        let bounds = RectI::new(0, 0, img.width() as i32, img.height() as i32);
+        let rect = rect.intersect(&bounds);
+        if rect.is_empty() {
+            return Err("The screen or window is empty".into());
+        }
+        img = image::imageops::crop_imm(
+            &img,
+            rect.x as u32,
+            rect.y as u32,
+            rect.w as u32,
+            rect.h as u32,
+        )
+        .to_image();
+    }
+    output::copy_image(&Image {
+        w: img.width(),
+        h: img.height(),
+        rgba: img.into_raw(),
+    })
+}
+
+fn rename_capture(old: &Path, requested: &str) -> Result<(), String> {
+    let name = requested.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.chars().any(|c| c == '/' || c == '\\')
+    {
+        return Err("Choose a valid filename".into());
+    }
+    let mut filename = std::ffi::OsString::from(name);
+    if Path::new(name).extension().is_none() {
+        if let Some(ext) = old.extension() {
+            filename.push(".");
+            filename.push(ext);
+        }
+    }
+    let Some(parent) = old.parent() else {
+        return Err("The capture has no folder".into());
+    };
+    let new = parent.join(filename);
+    if new == old {
+        return Ok(());
+    }
+    if new.exists() {
+        return Err("A capture with that name already exists".into());
+    }
+    std::fs::rename(old, &new).map_err(|e| format!("{}: {e}", old.display()))?;
+    crate::history::rename(old, &new);
+    crate::full::rename_picture(&crate::full::root(), old, &new);
+    Ok(())
+}
+
 fn match_monitor(monitors: &[MonitorHandle], shot: &Shot, index: usize) -> Option<MonitorHandle> {
     let k = shot.px_per_unit();
     let scaled = (
@@ -693,6 +752,8 @@ fn overlay_key(key: &WinitKey) -> Option<overlay::Key> {
         WinitKey::Named(NamedKey::Delete) => Some(overlay::Key::Delete),
         WinitKey::Named(NamedKey::ArrowLeft) => Some(overlay::Key::Left),
         WinitKey::Named(NamedKey::ArrowRight) => Some(overlay::Key::Right),
+        WinitKey::Named(NamedKey::Home) => Some(overlay::Key::Home),
+        WinitKey::Named(NamedKey::End) => Some(overlay::Key::End),
         WinitKey::Named(NamedKey::ArrowUp) => Some(overlay::Key::Up),
         WinitKey::Named(NamedKey::ArrowDown) => Some(overlay::Key::Down),
         WinitKey::Character(s) => s.chars().next().map(overlay::Key::Char),
@@ -1055,7 +1116,11 @@ impl App {
         let session = self.session.as_mut()?;
         match std::mem::replace(&mut session.keep, Keep::Nothing) {
             Keep::Nothing => None,
-            Keep::Fresh { windows, cache } => {
+            Keep::Fresh {
+                windows,
+                cache,
+                icons,
+            } => {
                 let edit = session.wins[idx].overlay.edit_state(idx)?;
                 let shots = session
                     .wins
@@ -1078,6 +1143,7 @@ impl App {
                     shots,
                     windows,
                     cache,
+                    icons,
                 };
                 Some(Pending { pixels, edit })
             }
@@ -1230,6 +1296,7 @@ impl App {
             return;
         }
         trace::mark("windows created");
+        Overlay::link_apps(wins.iter_mut().map(|win| &mut win.overlay));
 
         // Snip the active window: select it on the monitor that shows most
         // of it. Without one (the desktop has the focus), the window is picked
@@ -1271,6 +1338,12 @@ impl App {
                 start.keep
             }
             None if self.cfg.full_captures && req.kind == Kind::Snip => Keep::Fresh {
+                // Snapshot app icons while these window handles are still live,
+                // including when the user never opens the window picker.
+                icons: WindowCache::with_grabber(
+                    windows.iter().map(|w| w.id).collect(),
+                    capture::window_icon,
+                ),
                 windows,
                 cache: precaptured,
             },
@@ -1368,6 +1441,12 @@ impl App {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        // A pick from another screen must run the whole selection path there,
+        // including quick copy, scrolling capture and recording coordinates.
+        let idx = match session.wins[idx].overlay.take_remote_pick() {
+            Some((screen, id)) if session.wins[screen].overlay.select_window_id(id) => screen,
+            _ => idx,
+        };
         if session.wins[idx].overlay.take_started_selection() {
             // Only one monitor holds a selection at a time.
             for (i, win) in session.wins.iter_mut().enumerate() {
@@ -1384,8 +1463,14 @@ impl App {
             // Answered with "Cancel": Krab stays.
             self.quitting = false;
         }
-        for win in &mut session.wins {
+        let preview = session.wins[idx].overlay.app_preview();
+        for (i, win) in session.wins.iter_mut().enumerate() {
             win.overlay.set_shared(shared);
+            win.overlay.set_remote_preview(
+                preview
+                    .filter(|(screen, _)| *screen == i && i != idx)
+                    .map(|(_, id)| id),
+            );
             win.overlay.set_record_prefs(rec_format, rec_audio);
             let kind = win.overlay.cursor_kind();
             if kind != win.cursor {
@@ -1978,8 +2063,7 @@ impl App {
         };
         let (x, y) = (x - pad, y - pad);
         let (w, h) = (w + 2 * pad as u32, h + 2 * pad as u32);
-        let protected = self.cfg.hide_from_capture
-            || matches!(hud, Hud::Recording { .. } | Hud::Scrolling { .. });
+        let protected = self.cfg.hide_from_capture;
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut attrs = Window::default_attributes()
             .with_title("Krab")
@@ -2142,10 +2226,10 @@ impl App {
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_active(false)
-            // Recordings paint the markup themselves, without the toolbars. A
-            // drawing on the live screen is shown unless Krab is hidden from
-            // screen capture.
-            .with_content_protected(region.is_some() || self.cfg.hide_from_capture)
+            // Recordings paint the markup themselves, without the toolbars.
+            // The recorder excludes transparent Krab layers directly, so the
+            // window does not need to be hidden from every screen-sharing app.
+            .with_content_protected(self.cfg.hide_from_capture)
             .with_visible(false)
             .with_inner_size(PhysicalSize::new(w, h))
             .with_position(PhysicalPosition::new(native.x, native.y));
@@ -2603,6 +2687,12 @@ impl App {
             .wins
             .iter()
             .position(|w| w.overlay.has_selection())
+            .or_else(|| {
+                session
+                    .wins
+                    .iter()
+                    .position(|w| w.overlay.app_preview().is_some())
+            })
             .unwrap_or(idx);
         let mut target = idx;
         match event {
@@ -3272,11 +3362,10 @@ impl App {
             pooled.window.set_content_protected(hide);
         }
         for win in &self.huds {
-            let always = matches!(win.hud, Hud::Recording { .. } | Hud::Scrolling { .. });
-            win.window.set_content_protected(always || hide);
+            win.window.set_content_protected(hide);
         }
         if let Some(layer) = &self.layer {
-            layer.window.set_content_protected(true);
+            layer.window.set_content_protected(hide);
         }
         for sketch in &self.sketches {
             sketch.window.set_content_protected(hide);
@@ -3576,9 +3665,48 @@ impl App {
                     });
                 }
             }
+            Action::CopyPart { image, crop } => {
+                let copied = copy_part(&image, crop);
+                if let Some(sw) = &mut self.settings {
+                    sw.ui.notice(match copied {
+                        Ok(()) => "Copied to clipboard".into(),
+                        Err(e) => format!("Could not copy: {e}"),
+                    });
+                    sw.window.request_redraw();
+                }
+            }
+            Action::RenameCapture(old, requested) => {
+                let result = rename_capture(&old, &requested);
+                let success = result.is_ok();
+                if let Some(sw) = &mut self.settings {
+                    sw.ui.notice(match result {
+                        Ok(()) => "Capture renamed".into(),
+                        Err(e) => format!("Could not rename: {e}"),
+                    });
+                    sw.window.request_redraw();
+                }
+                if success {
+                    self.refresh_captures();
+                }
+            }
             Action::ShowParts(dir) => {
                 if let Some(sw) = &mut self.settings {
-                    sw.ui.show_parts(crate::full::parts(&dir));
+                    let parts = crate::full::parts(&dir);
+                    let windows: Vec<_> = parts
+                        .iter()
+                        .filter_map(|p| match p.part {
+                            crate::full::Part::Window(id) => Some((id, p.label.clone())),
+                            _ => None,
+                        })
+                        .collect();
+                    sw.ui.show_parts(parts);
+                    if !windows.is_empty() {
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            let icons = crate::gallery::part_icons(&dir, windows);
+                            let _ = proxy.send_event(UserEvent::PartIcons(dir, icons));
+                        });
+                    }
                 }
             }
             Action::DeleteCapture(path) => {
@@ -3897,6 +4025,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Thumb(key, thumb) => {
                 if let Some(sw) = &mut self.settings {
                     sw.ui.set_thumb(key, thumb);
+                    sw.window.request_redraw();
+                }
+            }
+            UserEvent::PartIcons(dir, icons) => {
+                if let Some(sw) = &mut self.settings {
+                    sw.ui.set_part_icons(&dir, icons);
                     sw.window.request_redraw();
                 }
             }

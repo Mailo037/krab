@@ -335,7 +335,7 @@ impl Blitter {
 
     /// Copy the screen area at (`x`, `y`) into `out` as `0xFFRRGGBB`.
     fn grab(&mut self, x: i32, y: i32, out: &mut Vec<u32>) -> Result<(), String> {
-        self.grab_with(x, y, out, false)
+        self.grab_with(x, y, out, false, true)
     }
 
     fn grab_with(
@@ -344,21 +344,16 @@ impl Blitter {
         y: i32,
         out: &mut Vec<u32>,
         cursor: bool,
+        include_layered: bool,
     ) -> Result<(), String> {
         let n = (self.w * self.h) as usize;
         unsafe {
-            if BitBlt(
-                self.mem,
-                0,
-                0,
-                self.w,
-                self.h,
-                self.screen,
-                x,
-                y,
-                SRCCOPY | CAPTUREBLT,
-            ) == 0
-            {
+            let rop = if include_layered {
+                SRCCOPY | CAPTUREBLT
+            } else {
+                SRCCOPY
+            };
+            if BitBlt(self.mem, 0, 0, self.w, self.h, self.screen, x, y, rop) == 0 {
                 return Err("BitBlt failed".into());
             }
             if cursor {
@@ -831,7 +826,11 @@ impl Grabber {
     }
 
     pub fn grab(&mut self, out: &mut Vec<u32>) -> Result<(), String> {
-        self.blitter.grab_with(self.x, self.y, out, self.cursor)
+        // Krab's recording and HUD layers are transparent layered windows.
+        // Leaving CAPTUREBLT off keeps them out of the recording, while they
+        // remain ordinary visible windows to Discord and other screen shares.
+        self.blitter
+            .grab_with(self.x, self.y, out, self.cursor, false)
     }
 }
 

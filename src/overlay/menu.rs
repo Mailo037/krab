@@ -72,6 +72,9 @@ pub(super) struct Menu {
     pub serial: u64,
     pub input: MenuInput,
     pub search: String,
+    /// Cursor and selection anchor as byte offsets into `search`.
+    pub search_cursor: usize,
+    pub search_anchor: usize,
 }
 
 impl Menu {
@@ -94,6 +97,63 @@ impl Menu {
         self.items
             .iter()
             .any(|i| matches!(i, Some(Item::RecordAudio(_))))
+    }
+
+    fn selection(&self) -> (usize, usize) {
+        if self.search_cursor <= self.search_anchor {
+            (self.search_cursor, self.search_anchor)
+        } else {
+            (self.search_anchor, self.search_cursor)
+        }
+    }
+
+    pub fn insert_search(&mut self, text: &str) {
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if filtered.is_empty() { return; }
+        let (start, end) = self.selection();
+        self.search.replace_range(start..end, &filtered);
+        self.search_cursor = start + filtered.len();
+        self.search_anchor = self.search_cursor;
+    }
+
+    pub fn delete_search(&mut self, forward: bool) {
+        let (start, end) = self.selection();
+        if start != end {
+            self.search.replace_range(start..end, "");
+            self.search_cursor = start;
+        } else if forward {
+            if let Some(ch) = self.search[start..].chars().next() {
+                self.search.replace_range(start..start + ch.len_utf8(), "");
+            }
+        } else if start > 0 {
+            let prev = self.search[..start].char_indices().next_back().map_or(0, |(i, _)| i);
+            self.search.replace_range(prev..start, "");
+            self.search_cursor = prev;
+        }
+        self.search_anchor = self.search_cursor;
+    }
+
+    pub fn move_search(&mut self, right: bool, extend: bool) {
+        let mut to = self.search_cursor;
+        if right {
+            to += self.search[to..].chars().next().map_or(0, char::len_utf8);
+        } else {
+            to = self.search[..to].char_indices().next_back().map_or(0, |(i, _)| i);
+        }
+        if extend {
+            self.search_cursor = to;
+        } else {
+            let (start, end) = self.selection();
+            self.search_cursor = if self.search_cursor != self.search_anchor {
+                if right { end } else { start }
+            } else { to };
+            self.search_anchor = self.search_cursor;
+        }
+    }
+
+    pub fn select_all_search(&mut self) {
+        self.search_anchor = 0;
+        self.search_cursor = self.search.len();
     }
 }
 
@@ -239,6 +299,8 @@ impl Overlay {
             serial: 0,
             input: MenuInput::None,
             search: String::new(),
+            search_cursor: 0,
+            search_anchor: 0,
         });
     }
 
@@ -304,6 +366,8 @@ impl Overlay {
             serial: 0,
             input: MenuInput::None,
             search: String::new(),
+            search_cursor: 0,
+            search_anchor: 0,
         }
     }
 
@@ -684,6 +748,17 @@ impl Overlay {
             } else {
                 &menu.search
             };
+            let (start, end) = menu.selection();
+            if start != end {
+                let selected = &menu.search[start..end];
+                let before = &menu.search[..start];
+                let x = search.x + 10.0 * s + face.measure(before, em);
+                let w = face.measure(selected, em).max(1.0);
+                c.fill_rect(
+                    RectF::new(x, search.y + 4.0 * s, w, search.h - 8.0 * s),
+                    theme::ACCENT.alpha(0.45),
+                );
+            }
             face.draw(
                 c,
                 label,
@@ -696,6 +771,17 @@ impl Overlay {
                     theme::TEXT
                 },
             );
+            if menu.has_input() {
+                let cursor = menu.search_cursor.min(menu.search.len());
+                let before = &menu.search[..cursor];
+                let cx = search.x + 10.0 * s + face.measure(before, em);
+                c.line(
+                    Pt::new(cx, search.y + 6.0 * s),
+                    Pt::new(cx, search.bottom() - 6.0 * s),
+                    1.0 * s,
+                    theme::ACCENT,
+                );
+            }
         }
         for (i, (item, row)) in menu.items.iter().zip(&rows).enumerate() {
             let (Some(item), Some(r)) = (item, row) else {
@@ -725,6 +811,12 @@ impl Overlay {
             }
             let cy = r.y + r.h / 2.0;
             let icon_c = Pt::new(r.x + 16.0 * s, cy);
+            if let Item::TranslateTo(code, _) = item {
+                crate::gfx::draw_language_flag(c, code, icon_c, 16.0 * s);
+                if self.opts.translate_language == *code {
+                    icons::draw(c, Icon::Check, icon_c, 11.0 * s, theme::TEXT);
+                }
+            }
             let swatch = match item {
                 Item::CopyColor | Item::CopyColorRgb | Item::CopyColorHsl => Some(menu.color),
                 Item::RecolorMarkup => Some(self.color),
@@ -736,8 +828,10 @@ impl Overlay {
                     4.0 * s,
                     color,
                 );
-            } else if let Some(icon) = self.entry_icon(*item) {
-                icons::draw(c, icon, icon_c, 16.0 * s, theme::ICON);
+            } else if !matches!(item, Item::TranslateTo(_, _)) {
+                if let Some(icon) = self.entry_icon(*item) {
+                    icons::draw(c, icon, icon_c, 16.0 * s, theme::ICON);
+                }
             }
             let label = self.label(menu, *item);
             face.draw(

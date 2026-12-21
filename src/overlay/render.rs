@@ -63,6 +63,7 @@ fn mix(a: u32, b: u32, t: u32) -> u32 {
 pub(super) struct PrevFrame {
     size: (u32, u32),
     bright: Option<RectI>,
+    preview: Option<u64>,
     masked: bool,
     version: u64,
     draft: Option<RectI>,
@@ -173,11 +174,17 @@ impl Overlay {
             ),
             _ => None,
         };
-        let pointed = (self.cursor_inside && !over_bar) || self.app_hover.is_some();
-        let hover_target = (self.sel.is_none() && idle && pointed)
+        let pointed = self.cursor_inside && !over_bar;
+        let hover_target = (self.sel.is_none() && idle)
             .then(|| match self.ui.mode {
-                Mode::Window => Some(self.hover_window.unwrap_or(full)),
-                Mode::Fullscreen => Some(full),
+                Mode::Window if self.remote_preview.is_some() => self
+                    .windows
+                    .iter()
+                    .find(|win| Some(win.id) == self.remote_preview)
+                    .map(|win| win.rect),
+                Mode::Window if self.app_hover.is_some() => self.hover_window,
+                Mode::Window if pointed => Some(self.hover_window.unwrap_or(full)),
+                Mode::Fullscreen if pointed => Some(full),
                 _ => None,
             })
             .flatten();
@@ -341,15 +348,19 @@ impl Overlay {
             .map(|b| b.intersect(&region))
             .filter(|b| !b.is_empty());
         if let Some(b) = inside {
-            let layer = self.layer.as_ref().filter(|l| Some(l.rect) == f.bright);
+            let layer = self
+                .preview
+                .as_ref()
+                .and_then(|p| p.pixels.as_deref().map(|px| (p.win.rect, px)))
+                .or_else(|| self.layer.as_ref().map(|l| (l.rect, l.px.as_slice())))
+                .filter(|(rect, _)| Some(*rect) == f.bright);
             let n = b.w as usize;
             for y in b.y..b.bottom() {
                 let d = at(y, b.x);
                 match layer {
-                    Some(l) => {
-                        let o =
-                            (y - l.rect.y) as usize * l.rect.w as usize + (b.x - l.rect.x) as usize;
-                        dst[d..d + n].copy_from_slice(&l.px[o..o + n]);
+                    Some((rect, px)) => {
+                        let o = (y - rect.y) as usize * rect.w as usize + (b.x - rect.x) as usize;
+                        dst[d..d + n].copy_from_slice(&px[o..o + n]);
                     }
                     None => {
                         let o = y as usize * w + b.x as usize;
@@ -439,6 +450,7 @@ impl Overlay {
         }
         self.ensure_size(w, h);
         self.keep_picture_selected();
+        self.update_preview();
         let f = self.frame_info();
         if f.bars.apps.is_some() {
             self.load_icons();
@@ -455,12 +467,17 @@ impl Overlay {
         self.draw_chrome(&mut Canvas::measure(w, h, &mut chrome), &f);
         let chrome = merge_rects(&chrome, f.full, 48);
 
+        let preview = self
+            .preview
+            .as_ref()
+            .filter(|p| p.pixels.is_some())
+            .map(|p| p.win.id);
         let prev = self.prev.take().filter(|p| incremental && p.size == (w, h));
         let damage = prev.map(|p| {
             let mut d: Vec<RectI> = Vec::new();
             d.extend(&p.chrome);
             d.extend(&chrome);
-            if p.version != self.ann_version {
+            if p.version != self.ann_version || p.preview != preview {
                 d.extend(p.bright);
                 d.extend(f.bright);
             } else if p.bright != f.bright || p.masked != f.masked {
@@ -505,6 +522,7 @@ impl Overlay {
         self.prev = Some(PrevFrame {
             size: (w, h),
             bright: f.bright,
+            preview,
             masked: f.masked,
             version: self.ann_version,
             draft: f.draft_rect,
@@ -689,6 +707,36 @@ impl Overlay {
                 w: self.w,
                 h: self.h,
             };
+            let (sel_start, sel_end) = if edit.cursor <= edit.anchor {
+                (edit.cursor, edit.anchor)
+            } else {
+                (edit.anchor, edit.cursor)
+            };
+            if sel_start != sel_end {
+                let metrics = text::ui().metrics(em);
+                let mut line_start = 0;
+                for (line_no, line) in edit.text.split('\n').enumerate() {
+                    let line_end = line_start + line.len();
+                    let a = sel_start.max(line_start).min(line_end);
+                    let b = sel_end.max(line_start).min(line_end);
+                    if a < b {
+                        let before = &edit.text[line_start..a];
+                        let selected = &edit.text[a..b];
+                        let x = edit.pos.x + text::ui().measure(before, em);
+                        let y = edit.pos.y + line_no as f32 * metrics.line_height;
+                        c.fill_rect(
+                            RectF::new(
+                                x,
+                                y,
+                                text::ui().measure(selected, em).max(2.0),
+                                metrics.line_height,
+                            ),
+                            theme::ACCENT.alpha(0.45),
+                        );
+                    }
+                    line_start = line_end.saturating_add(1);
+                }
+            }
             let shape = match edit.tip {
                 Some(tip) => Shape::Callout {
                     tip,
@@ -732,10 +780,12 @@ impl Overlay {
                 );
             }
             let m = text::ui().metrics(em);
-            let lines: Vec<&str> = edit.text.split('\n').collect();
-            let last = lines.last().copied().unwrap_or("");
-            let cx = edit.pos.x + text::ui().measure(last, em) + 1.5 * s;
-            let cy = edit.pos.y + (lines.len() as f32 - 1.0) * m.line_height;
+            let before = &edit.text[..edit.cursor.min(edit.text.len())];
+            let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+            let line = &before[line_start..];
+            let line_no = before.bytes().filter(|b| *b == b'\n').count();
+            let cx = edit.pos.x + text::ui().measure(line, em) + 1.5 * s;
+            let cy = edit.pos.y + line_no as f32 * m.line_height;
             // Inside a callout the caret sits on the bubble's colour.
             let caret = match edit.tip {
                 Some(_) if self.color.luma() > 170.0 => Color::rgb(0x1C, 0x1C, 0x1E),
@@ -992,7 +1042,7 @@ impl Overlay {
 
     fn draw_bar(&self, c: &mut Canvas, bar: &Bar) {
         let s = self.scale;
-        c.panel(bar.rect, bar.rect.h / 2.0, s);
+        c.bar_panel(bar.rect, s);
         for x in &bar.seps {
             let (y0, y1) = (bar.rect.y + 11.0 * s, bar.rect.bottom() - 11.0 * s);
             c.fill_rect(
@@ -1013,8 +1063,6 @@ impl Overlay {
         let active = self.btn_active(btn);
         let enabled = self.btn_enabled(btn);
         let center = r.center();
-        let radius = r.h / 2.0;
-
         match btn {
             Btn::Color(i) => {
                 let col = theme::PALETTE[i as usize];
@@ -1030,11 +1078,12 @@ impl Overlay {
                 return;
             }
             Btn::Width(i) => {
-                let round = r.w.min(r.h) / 2.0;
+                let side = r.w.min(r.h);
+                let back = RectF::new(center.x - side / 2.0, center.y - side / 2.0, side, side);
                 if active {
-                    c.fill_circle(center, round, theme::PRESSED);
+                    c.fill_squircle(back, theme::PRESSED);
                 } else if hovered {
-                    c.fill_circle(center, round, theme::HOVER);
+                    c.fill_squircle(back, theme::HOVER);
                 }
                 let dot = (2.0 + i as f32 * 1.7) * s;
                 c.fill_circle(center, dot, if active { Color::WHITE } else { theme::ICON });
@@ -1067,7 +1116,7 @@ impl Overlay {
             None
         };
         if let Some(f) = fill {
-            c.fill_rrect(r, radius, f);
+            c.fill_squircle(r, f);
         }
         let ink = if !enabled {
             theme::ICON_DISABLED

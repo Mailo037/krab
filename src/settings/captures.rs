@@ -3,6 +3,7 @@
 //! open on top of the window.
 
 use super::*;
+use super::{edit_delete, edit_insert, edit_move};
 use crate::full::{Part, PartInfo};
 use crate::gallery::{self, Item, Thumb, ThumbKey};
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ pub(super) enum Act {
     Parts,
     Open,
     Copy,
+    Rename,
     Reveal,
     Delete,
 }
@@ -37,9 +39,10 @@ impl Act {
     fn label(self) -> &'static str {
         match self {
             Act::Edit => "Edit",
-            Act::Parts => "Screens and windows",
+            Act::Parts => "Edit screens and windows",
             Act::Open => "Open",
             Act::Copy => "Copy",
+            Act::Rename => "Rename",
             Act::Reveal => "Show in folder",
             Act::Delete => "Delete",
         }
@@ -51,6 +54,7 @@ impl Act {
             Act::Parts => Icon::Layers,
             Act::Open => Icon::External,
             Act::Copy => Icon::Copy,
+            Act::Rename => Icon::Pen,
             Act::Reveal => Icon::Folder,
             Act::Delete => Icon::Trash,
         }
@@ -80,9 +84,14 @@ pub(super) enum CapHit {
     Back,
     /// An entry of the open menu.
     Entry(usize),
+    FilterEntry(usize),
     /// The search field of a list of options, or the space around them.
     Find,
     ClearFind,
+    CaptureFind,
+    ClearCaptureFind,
+    Filter,
+    RenameInput,
     Confirm,
     /// Anywhere that closes what is open on top.
     Dismiss,
@@ -93,12 +102,44 @@ pub(super) enum CapHit {
 pub(super) enum Popup {
     /// The right-click menu of a capture.
     Menu { item: Item, at: Pt },
+    PartMenu { path: PathBuf, part: PartInfo, at: Pt },
     /// The options of a choice with too many for one line.
     Options { choice: Choice, under: RectF },
     /// Really delete this one?
     Delete(Item),
     /// Really delete all full captures?
     ClearFull,
+    Rename { item: Item, value: String },
+    Filter { under: RectF },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureFilter {
+    All,
+    Images,
+    Videos,
+    Full,
+}
+
+impl Default for CaptureFilter {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+impl CaptureFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Images => "Images",
+            Self::Videos => "Videos",
+            Self::Full => "Full captures",
+        }
+    }
+
+    fn all() -> [Self; 4] {
+        [Self::All, Self::Images, Self::Videos, Self::Full]
+    }
 }
 
 #[derive(Default)]
@@ -115,6 +156,7 @@ pub(super) struct Captures {
     shown: Vec<ThumbKey>,
     /// The picture whose screens and windows are shown, and those.
     parts: Option<(PathBuf, Vec<PartInfo>)>,
+    part_icons: gallery::PartIcons,
     /// Where to go once the parts asked for arrive.
     parts_of: Option<PathBuf>,
     pub popup: Option<Popup>,
@@ -124,6 +166,16 @@ pub(super) struct Captures {
     popup_first: usize,
     /// What is typed to narrow the list down.
     find: String,
+    find_cursor: usize,
+    find_anchor: usize,
+    pub(super) capture_find: String,
+    pub(super) capture_find_cursor: usize,
+    pub(super) capture_find_anchor: usize,
+    pub(super) capture_filter: CaptureFilter,
+    pub(super) capture_typing: bool,
+    rename_fresh: bool,
+    pub(super) rename_cursor: usize,
+    pub(super) rename_anchor: usize,
     /// The line picked with the keyboard (index into the found ones).
     pick: Option<usize>,
     /// How far the wheel turned towards the next zoom step.
@@ -195,11 +247,25 @@ impl Settings {
             if parts.is_empty() {
                 self.notice("The full capture is gone".into());
             } else {
+                self.captures.part_icons.clear();
                 self.captures.parts = Some((path, parts));
                 self.page_scroll.pos = 0.0;
             }
         }
         self.dirty = true;
+    }
+
+    /// Ignore a late result if another capture is now open.
+    pub fn set_part_icons(&mut self, dir: &std::path::Path, icons: gallery::PartIcons) {
+        let current = self
+            .captures
+            .parts
+            .as_ref()
+            .and_then(|(_, parts)| parts.first()?.image.parent());
+        if current == Some(dir) {
+            self.captures.part_icons = icons;
+            self.dirty = true;
+        }
     }
 
     /// Say something short until the next click.
@@ -214,7 +280,17 @@ impl Settings {
         let c = &mut self.captures;
         c.popup_first = 0;
         c.find.clear();
+        c.find_cursor = 0;
+        c.find_anchor = 0;
         c.pick = None;
+        c.rename_fresh = matches!(&popup, Popup::Rename { .. });
+        if let Popup::Rename { value, .. } = &popup {
+            c.rename_cursor = value.len();
+            c.rename_anchor = c.rename_cursor;
+        } else {
+            c.rename_cursor = 0;
+            c.rename_anchor = 0;
+        }
         if let Popup::Options { choice, .. } = &popup {
             // Start with the chosen one in view.
             let now = choice.value(&self.cfg);
@@ -236,6 +312,7 @@ impl Settings {
 
     pub(super) fn close_parts(&mut self) -> bool {
         self.dirty = true;
+        self.captures.part_icons.clear();
         self.captures.parts_of = None;
         self.captures.parts.take().is_some()
     }
@@ -279,18 +356,123 @@ impl Settings {
         matches!(self.captures.popup, Some(Popup::Options { .. }))
     }
 
+    pub(super) fn is_renaming(&self) -> bool {
+        matches!(self.captures.popup, Some(Popup::Rename { .. }))
+    }
+
+    pub(super) fn capture_typing(&self) -> bool {
+        self.captures.capture_typing
+    }
+
     /// Narrow the list of options down to `find`.
     fn set_find(&mut self, find: String) {
         let c = &mut self.captures;
         c.pick = (!find.trim().is_empty()).then_some(0);
         c.find = find;
+        c.find_cursor = c.find.len();
+        c.find_anchor = c.find_cursor;
         c.popup_first = 0;
         self.dirty = true;
     }
 
+    fn filtered_indices(&self) -> Vec<usize> {
+        let query = self.captures.capture_find.trim().to_lowercase();
+        self.captures
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                let kind = match self.captures.capture_filter {
+                    CaptureFilter::All => true,
+                    CaptureFilter::Images => !item.video,
+                    CaptureFilter::Videos => item.video,
+                    CaptureFilter::Full => item.full.is_some(),
+                };
+                kind
+                    && (query.is_empty()
+                        || item.name().to_lowercase().contains(&query)
+                        || item.details().to_lowercase().contains(&query))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub(super) fn capture_find_input(&mut self, text: &str) {
+        edit_insert(
+            &mut self.captures.capture_find,
+            &mut self.captures.capture_find_cursor,
+            &mut self.captures.capture_find_anchor,
+            text,
+        );
+        self.page_scroll.pos = 0.0;
+        self.dirty = true;
+    }
+
+    pub(super) fn capture_find_backspace(&mut self, ctrl: bool) {
+        if ctrl {
+            self.captures.capture_find.clear();
+            self.captures.capture_find_cursor = 0;
+            self.captures.capture_find_anchor = 0;
+        } else {
+            edit_delete(
+                &mut self.captures.capture_find,
+                &mut self.captures.capture_find_cursor,
+                &mut self.captures.capture_find_anchor,
+                false,
+            );
+        }
+        self.page_scroll.pos = 0.0;
+        self.dirty = true;
+    }
+
     pub(super) fn find_input(&mut self, text: &str) {
-        let find = format!("{}{text}", self.captures.find);
-        self.set_find(find.trim_start().into());
+        edit_insert(
+            &mut self.captures.find,
+            &mut self.captures.find_cursor,
+            &mut self.captures.find_anchor,
+            text,
+        );
+        let cursor = self.captures.find_cursor;
+        self.set_find(self.captures.find.trim_start().into());
+        self.captures.find_cursor = cursor.min(self.captures.find.len());
+        self.captures.find_anchor = self.captures.find_cursor;
+    }
+
+    pub(super) fn rename_input(&mut self, text: &str) {
+        if let Some(Popup::Rename { value, .. }) = &mut self.captures.popup {
+            if self.captures.rename_fresh {
+                value.clear();
+                self.captures.rename_cursor = 0;
+                self.captures.rename_anchor = 0;
+                self.captures.rename_fresh = false;
+            }
+            edit_insert(
+                value,
+                &mut self.captures.rename_cursor,
+                &mut self.captures.rename_anchor,
+                text,
+            );
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn rename_backspace(&mut self, ctrl: bool) {
+        if let Some(Popup::Rename { value, .. }) = &mut self.captures.popup {
+            if ctrl || self.captures.rename_fresh {
+                value.clear();
+                self.captures.rename_cursor = 0;
+                self.captures.rename_anchor = 0;
+                self.captures.rename_fresh = false;
+            } else {
+                edit_delete(
+                    value,
+                    &mut self.captures.rename_cursor,
+                    &mut self.captures.rename_anchor,
+                    false,
+                );
+            }
+            self.dirty = true;
+        }
     }
 
     /// The pointer takes over from the keyboard.
@@ -314,14 +496,34 @@ impl Settings {
         let last = found.len().saturating_sub(1);
         match code {
             KeyCode::Backspace => {
-                let mut find = std::mem::take(&mut self.captures.find);
                 if ctrl {
-                    find.clear();
+                    self.captures.find.clear();
+                    self.captures.find_cursor = 0;
+                    self.captures.find_anchor = 0;
                 } else {
-                    find.pop();
+                    edit_delete(
+                        &mut self.captures.find,
+                        &mut self.captures.find_cursor,
+                        &mut self.captures.find_anchor,
+                        false,
+                    );
                 }
-                self.set_find(find);
+                self.set_find(self.captures.find.clone());
             }
+            KeyCode::Delete => {
+                edit_delete(
+                    &mut self.captures.find,
+                    &mut self.captures.find_cursor,
+                    &mut self.captures.find_anchor,
+                    true,
+                );
+                self.set_find(self.captures.find.clone());
+            }
+            KeyCode::ArrowLeft => edit_move(&self.captures.find, &mut self.captures.find_cursor, &mut self.captures.find_anchor, false, false),
+            KeyCode::ArrowRight => edit_move(&self.captures.find, &mut self.captures.find_cursor, &mut self.captures.find_anchor, true, false),
+            KeyCode::Home => { self.captures.find_cursor = 0; self.captures.find_anchor = 0; }
+            KeyCode::End => { self.captures.find_cursor = self.captures.find.len(); self.captures.find_anchor = self.captures.find_cursor; }
+            KeyCode::KeyA if ctrl => { self.captures.find_anchor = 0; self.captures.find_cursor = self.captures.find.len(); }
             KeyCode::ArrowDown | KeyCode::ArrowUp if !found.is_empty() => {
                 let rows = self.option_rows();
                 let c = &mut self.captures;
@@ -367,10 +569,24 @@ impl Settings {
         let at = self.pointer.unwrap_or_default();
         let hit = self.hover();
         self.close_popup();
-        if let Some(Hit::Capture(CapHit::Tile(i) | CapHit::Do(_, i))) = hit {
-            if let Some(item) = self.captures.items.get(i).cloned() {
-                self.open_popup(Popup::Menu { item, at });
+        match hit {
+            Some(Hit::Capture(CapHit::Tile(i) | CapHit::Do(_, i))) => {
+                if let Some(item) = self.captures.items.get(i).cloned() {
+                    self.open_popup(Popup::Menu { item, at });
+                }
             }
+            Some(Hit::Capture(CapHit::Part(i))) => {
+                if let Some((path, parts)) = &self.captures.parts {
+                    if let Some(part) = parts.get(i).cloned() {
+                        self.open_popup(Popup::PartMenu {
+                            path: path.clone(),
+                            part,
+                            at,
+                        });
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -481,12 +697,72 @@ impl Settings {
                         return self.act(*act, item);
                     }
                 }
+                Some(Popup::PartMenu { path, part, .. }) => {
+                    self.close_popup();
+                    match i {
+                        0 => return vec![Action::EditCapture(path, None)],
+                        1 => return vec![Action::EditCapture(path, Some(part.part))],
+                        2 => {
+                            return vec![Action::CopyPart {
+                                image: part.image,
+                                crop: part.crop,
+                            }]
+                        }
+                        3 => return vec![Action::Reveal(part.image)],
+                        4 => {
+                            if let Some(item) = self
+                                .captures
+                                .items
+                                .iter()
+                                .find(|item| item.path == path)
+                                .cloned()
+                            {
+                                self.open_popup(Popup::Delete(item));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 Some(Popup::Options { choice, .. }) => {
                     self.close_popup();
                     return self.choose(choice, i);
                 }
                 _ => {}
             },
+            CapHit::FilterEntry(i) => {
+                if matches!(self.captures.popup, Some(Popup::Filter { .. })) {
+                    if let Some(filter) = CaptureFilter::all().get(i).copied() {
+                        self.captures.capture_filter = filter;
+                        self.page_scroll.pos = 0.0;
+                    }
+                    self.close_popup();
+                }
+            }
+            CapHit::CaptureFind => self.captures.capture_typing = true,
+            CapHit::ClearCaptureFind => {
+                self.captures.capture_find.clear();
+                self.captures.capture_find_cursor = 0;
+                self.captures.capture_find_anchor = 0;
+                self.captures.capture_typing = true;
+                self.page_scroll.pos = 0.0;
+            }
+            CapHit::Filter => {
+                let inner_right = self.view.0 - MARGIN - 16.0;
+                let view_left = inner_right - 70.0;
+                let filter_right = if self.cfg.captures_view == "list" {
+                    view_left - 8.0
+                } else {
+                    view_left - 86.0
+                };
+                let under = RectF::new(
+                    filter_right - 86.0,
+                    HEADER + 8.0,
+                    86.0,
+                    32.0,
+                );
+                self.open_popup(Popup::Filter { under });
+            }
+            CapHit::RenameInput => {}
             CapHit::Confirm => {
                 let popup = self.captures.popup.clone();
                 self.close_popup();
@@ -498,6 +774,12 @@ impl Settings {
                     Some(Popup::ClearFull) => {
                         self.captures.full_bytes = 0;
                         return vec![Action::ClearFull];
+                    }
+                    Some(Popup::Rename { item, value }) => {
+                        let value = value.trim().to_string();
+                        if !value.is_empty() && value != item.name() {
+                            return vec![Action::RenameCapture(item.path, value)];
+                        }
                     }
                     _ => {}
                 }
@@ -516,6 +798,13 @@ impl Settings {
             Act::Edit => Action::EditCapture(item.path, None),
             Act::Open => Action::OpenFile(item.path),
             Act::Copy => Action::CopyCapture(item.path),
+            Act::Rename => {
+                self.open_popup(Popup::Rename {
+                    value: item.name(),
+                    item,
+                });
+                return Vec::new();
+            }
             Act::Reveal => Action::Reveal(item.path),
             Act::Parts => {
                 let Some(dir) = item.full else {
@@ -545,10 +834,11 @@ impl Settings {
         let list = self.cfg.captures_view == "list";
         let parts = self.captures.parts.as_ref().map_or(0, |(_, p)| p.len());
         let showing_parts = parts > 0;
+        let filtered = (!showing_parts).then(|| self.filtered_indices());
         let n = if showing_parts {
             parts
         } else {
-            self.captures.items.len()
+            filtered.as_ref().map_or(0, Vec::len)
         };
 
         let inner = RectF::new(view.x + 16.0, view.y, view.w - 32.0, view.h);
@@ -570,9 +860,10 @@ impl Settings {
         let first = (pos / step) as usize * cols;
         let last = (((pos + view.h) / step) as usize + 1) * cols;
         let mut tiles = Vec::new();
-        for i in first..last.min(n) {
-            let x = inner.x + (i % cols) as f32 * (tw + GAP);
-            let y = view.y + (i / cols) as f32 * step - pos;
+        for shown_i in first..last.min(n) {
+            let i = filtered.as_ref().map_or(shown_i, |items| items[shown_i]);
+            let x = inner.x + (shown_i % cols) as f32 * (tw + GAP);
+            let y = view.y + (shown_i / cols) as f32 * step - pos;
             if showing_parts {
                 let r = RectF::new(x, y, tw, step - 4.0);
                 self.draw_part(p, i, r, picture_h, &mut tiles);
@@ -589,7 +880,15 @@ impl Settings {
         }
         if n == 0 && self.captures.loaded {
             let middle = RectF::new(view.x, view.y, view.w, view.h - BAR / 2.0);
-            p.centered("No captures yet", middle, 13.5, theme::TEXT_DIM);
+            let empty = if !showing_parts
+                && (!self.captures.capture_find.trim().is_empty()
+                    || self.captures.capture_filter != CaptureFilter::All)
+            {
+                "No captures match"
+            } else {
+                "No captures yet"
+            };
+            p.centered(empty, middle, 13.5, theme::TEXT_DIM);
         }
         let c = &mut self.captures;
         let pixels: usize = c.thumbs.values().flatten().map(|t| t.px.len()).sum();
@@ -617,15 +916,53 @@ impl Settings {
             draw_zoom(p, inner.right(), cy, cols, column_range(inner.w), hits);
             return;
         }
-        if self.captures.loaded && n > 0 {
+        if self.captures.loaded {
             let count = if n == 1 {
                 "1 capture".to_string()
             } else {
                 format!("{n} captures")
             };
-            p.text(&count, inner.x, cy + 5.0, 13.5, theme::TEXT_DIM);
+            p.text(&count, inner.x, cy + 5.0, 12.5, theme::TEXT_DIM);
         }
+        // Search and filter stay in the header so the gallery can be narrowed
+        // without leaving the page.
         let seg = RectF::new(inner.right() - 70.0, cy - 16.0, 70.0, 32.0);
+        let filter_right = if list { seg.x - 8.0 } else { seg.x - 86.0 };
+        let filter = RectF::new(filter_right - 86.0, cy - 16.0, 86.0, 32.0);
+        p.control(filter, filter.h / 2.0, Hit::Capture(CapHit::Filter));
+        p.text(
+            self.captures.capture_filter.label(),
+            filter.x + 12.0,
+            cy + 4.5,
+            11.5,
+            theme::TEXT,
+        );
+        icons::draw(
+            p.c,
+            Icon::Chevron,
+            p.pt(Pt::new(filter.right() - 14.0, cy)),
+            13.0 * p.s,
+            theme::TEXT_DIM,
+        );
+        hits.push((filter, Hit::Capture(CapHit::Filter)));
+        let search = RectF::new(filter.x - 8.0 - 160.0, cy - 16.0, 160.0, 32.0);
+        p.control(search, search.h / 2.0, Hit::Capture(CapHit::CaptureFind));
+        let at = p.pt(Pt::new(search.x + 16.0, cy));
+        icons::draw(p.c, Icon::Search, at, 15.0 * p.s, theme::TEXT_DIM);
+        let clear = p.search_text(
+            search,
+            31.0,
+            11.5,
+            &self.captures.capture_find,
+            self.captures.capture_typing.then_some((
+                self.captures.capture_find_cursor,
+                self.captures.capture_find_anchor,
+            )),
+            1.0,
+            Hit::Capture(CapHit::ClearCaptureFind),
+        );
+        hits.push((search, Hit::Capture(CapHit::CaptureFind)));
+        hits.extend(clear.map(|r| (r, Hit::Capture(CapHit::ClearCaptureFind))));
         p.c.fill_rrect(p.r(seg), seg.h / 2.0 * p.s, CONTROL);
         for (k, (icon, is_list)) in [(Icon::Grid, false), (Icon::List, true)]
             .into_iter()
@@ -800,16 +1137,30 @@ impl Settings {
             big: false,
         };
         self.draw_thumb(p, key, pic.inflate(-INSET), RADIUS - INSET);
-        let icon = match part.part {
-            Part::Monitor(_) => Icon::ModeFull,
-            Part::Window(_) => Icon::ModeWindow,
-        };
         let cy = pic.bottom() + 14.0;
         let at = p.pt(Pt::new(r.x + 9.0, cy));
-        icons::draw(p.c, icon, at, 15.0 * p.s, theme::TEXT_DIM);
+        match part.part {
+            Part::Monitor(_) => icons::draw(p.c, Icon::ModeFull, at, 15.0 * p.s, theme::TEXT_DIM),
+            Part::Window(id) => {
+                if let Some(icon) = self.captures.part_icons.get(&id) {
+                    let dst = p.r(RectF::new(r.x + 1.0, cy - 8.0, 16.0, 16.0));
+                    p.c.draw_image(&icon.px, icon.w, icon.h, dst.round().to_f(), 0.0);
+                } else {
+                    icons::draw(p.c, Icon::ModeWindow, at, 15.0 * p.s, theme::TEXT_DIM);
+                }
+            }
+        }
         let label = ellipsize(&part.label, 12.5 * p.s, (r.w - 24.0) * p.s);
         p.text(&label, r.x + 22.0, cy + 4.5, 12.5, theme::TEXT);
         hits.push((r, hit));
+
+        // Keep the individual edit action visible. The tile itself stays
+        // clickable as a compact shortcut, while the pen makes it clear that
+        // every screen and window can be edited on its own.
+        let button = RectF::new(pic.right() - 34.0, pic.y + 6.0, 28.0, 28.0);
+        let back = Some(if p.hover == Some(hit) { TIP } else { CONTROL });
+        p.icon_button(button, Icon::Pen, hit, back);
+        hits.push((button, hit));
     }
 
     // ---- on top of the window ----------------------------------------------
@@ -856,25 +1207,64 @@ impl Settings {
                 let acts = entries(item);
                 let w = acts.iter().map(|a| measure(a.label())).fold(0.0, f32::max) + 60.0;
                 // Deleting stands apart from the rest.
-                let h = acts.len() as f32 * MENU_ROW + 8.0 + 12.0;
+                let delete_at = acts.iter().position(|a| *a == Act::Delete);
+                let h = acts.len() as f32 * MENU_ROW
+                    + if delete_at.is_some() { 8.0 } else { 0.0 }
+                    + 12.0;
                 let frame = keep(w, h, at.x, at.y);
-                let rows: Vec<RectF> = (0..acts.len())
-                    .map(|i| {
-                        let apart = if acts[i] == Act::Delete { 8.0 } else { 0.0 };
-                        let y = frame.y + 6.0 + i as f32 * MENU_ROW + apart;
-                        RectF::new(frame.x + 6.0, y, w - 12.0, MENU_ROW)
-                    })
-                    .collect();
+                let rows: Vec<RectF> = (0..acts.len()).map(|i| {
+                    let apart = if delete_at.is_some_and(|delete| i >= delete) { 8.0 } else { 0.0 };
+                    let y = frame.y + 6.0 + i as f32 * MENU_ROW + apart;
+                    RectF::new(frame.x + 6.0, y, w - 12.0, MENU_ROW)
+                }).collect();
                 p.c.layer(alpha, 0.0, 0.0, |c| {
                     let mut p = Painter { c, s, hover };
                     p.popup(frame);
                     for (i, (act, r)) in acts.iter().zip(&rows).enumerate() {
+                        if delete_at == Some(i) {
+                            let y = r.y - 4.0;
+                            p.c.fill_rect(
+                                p.r(RectF::new(frame.x + 14.0, y, w - 28.0, 1.0)),
+                                Color::rgba(255, 255, 255, 30),
+                            );
+                        }
                         let col = if *act == Act::Delete {
                             theme::DANGER
                         } else {
                             theme::TEXT
                         };
                         p.entry(*r, act.label(), Some(act.icon()), col, entry(i));
+                    }
+                });
+                hits.push((frame, Hit::Capture(CapHit::Entry(usize::MAX))));
+                hits.extend(rows.into_iter().enumerate().map(|(i, r)| (r, entry(i))));
+            }
+            Popup::PartMenu { at, .. } => {
+                let labels = [
+                    ("Edit", Icon::Pen),
+                    ("Edit separate", Icon::Layers),
+                    ("Copy", Icon::Copy),
+                    ("Show in folder", Icon::Folder),
+                    ("Delete full capture", Icon::Trash),
+                ];
+                let w = labels.iter().map(|(t, _)| measure(t)).fold(0.0, f32::max) + 60.0;
+                let h = labels.len() as f32 * MENU_ROW + 8.0;
+                let frame = keep(w, h, at.x, at.y);
+                let rows: Vec<RectF> = (0..labels.len())
+                    .map(|i| RectF::new(frame.x + 6.0, frame.y + 6.0 + i as f32 * MENU_ROW, w - 12.0, MENU_ROW))
+                    .collect();
+                p.c.layer(alpha, 0.0, 0.0, |c| {
+                    let mut p = Painter { c, s, hover };
+                    p.popup(frame);
+                    for (i, ((label, icon), r)) in labels.iter().zip(&rows).enumerate() {
+                        if i == labels.len() - 1 {
+                            p.c.fill_rect(
+                                p.r(RectF::new(frame.x + 14.0, r.y - 4.0, w - 28.0, 1.0)),
+                                Color::rgba(255, 255, 255, 30),
+                            );
+                        }
+                        let col = (i == labels.len() - 1).then_some(theme::DANGER).unwrap_or(theme::TEXT);
+                        p.entry(*r, label, Some(*icon), col, entry(i));
                     }
                 });
                 hits.push((frame, Hit::Capture(CapHit::Entry(usize::MAX))));
@@ -916,13 +1306,25 @@ impl Settings {
                     p.c.fill_rrect(p.r(field), field.h / 2.0 * s, CONTROL);
                     let at = p.pt(Pt::new(field.x + 17.0, field.center().y));
                     icons::draw(p.c, Icon::Search, at, 16.0 * s, theme::TEXT_DIM);
-                    let b = p.search_text(field, 34.0, 13.0, find, true, 1.0, clear_hit);
+                    let edit = Some((self.captures.find_cursor, self.captures.find_anchor));
+                    let b = p.search_text(field, 34.0, 13.0, find, edit, 1.0, clear_hit);
                     clear.set(b);
                     p.hover = lit;
                     for (k, i) in shown.iter().enumerate() {
                         let (value, label) = options[*i];
                         let icon = (value == now).then_some(Icon::Check);
-                        p.entry(row(k), label, icon, theme::TEXT, entry(*i));
+                        let r = row(k);
+                        if *choice == Choice::TranslateLanguage {
+                            crate::gfx::draw_language_flag(
+                                p.c,
+                                value,
+                                p.pt(Pt::new(r.x + 16.0, r.center().y)),
+                                16.0 * s,
+                            );
+                            p.entry(r, label, icon, theme::TEXT, entry(*i));
+                        } else {
+                            p.entry(r, label, icon, theme::TEXT, entry(*i));
+                        }
                     }
                     if shown.is_empty() {
                         p.centered("Nothing found", row(0), 13.0, theme::TEXT_DIM);
@@ -992,6 +1394,50 @@ impl Settings {
                 hits.push((cancel, no));
                 hits.push((ok, yes));
             }
+            Popup::Rename { value, .. } => {
+                let (w, h) = (360.0, 142.0);
+                let frame = keep(w, h, (vw - w) / 2.0, (vh - h) / 2.0);
+                let field = RectF::new(frame.x + 16.0, frame.y + 44.0, w - 32.0, 34.0);
+                let cancel = RectF::new(frame.right() - 16.0 - 176.0, frame.bottom() - 46.0, 84.0, 32.0);
+                let ok = RectF::new(frame.right() - 16.0 - 84.0, cancel.y, 84.0, 32.0);
+                let yes = Hit::Capture(CapHit::Confirm);
+                let no = Hit::Capture(CapHit::Dismiss);
+                p.c.layer(alpha, 0.0, 0.0, |c| {
+                    let mut p = Painter { c, s, hover };
+                    p.popup(frame);
+                    p.text("Rename capture", frame.x + 16.0, frame.y + 28.0, 15.0, theme::TEXT);
+                    p.c.fill_rrect(p.r(field), field.h / 2.0 * s, CONTROL);
+                    let edit = Some((self.captures.rename_cursor, self.captures.rename_anchor));
+                    p.search_text(field, 12.0, 12.5, value, edit, 1.0, Hit::Capture(CapHit::RenameInput));
+                    p.c.fill_rrect(p.r(cancel), cancel.h / 2.0 * s, CONTROL);
+                    p.centered("Cancel", cancel, 12.5, theme::TEXT);
+                    p.c.fill_rrect(p.r(ok), ok.h / 2.0 * s, theme::ACCENT);
+                    p.centered("Rename", ok, 12.5, Color::WHITE);
+                });
+                hits.push((frame, Hit::Capture(CapHit::Entry(usize::MAX))));
+                hits.push((field, Hit::Capture(CapHit::RenameInput)));
+                hits.push((cancel, no));
+                hits.push((ok, yes));
+            }
+            Popup::Filter { under } => {
+                let labels = CaptureFilter::all();
+                let w = 150.0;
+                let h = labels.len() as f32 * MENU_ROW + 8.0;
+                let frame = keep(w, h, under.right() - w, under.bottom() + 4.0);
+                p.c.layer(alpha, 0.0, 0.0, |c| {
+                    let mut p = Painter { c, s, hover };
+                    p.popup(frame);
+                    for (i, filter) in labels.into_iter().enumerate() {
+                        let r = RectF::new(frame.x + 6.0, frame.y + 6.0 + i as f32 * MENU_ROW, w - 12.0, MENU_ROW);
+                        let icon = (filter == self.captures.capture_filter).then_some(Icon::Check);
+                        p.entry(r, filter.label(), icon, theme::TEXT, Hit::Capture(CapHit::FilterEntry(i)));
+                    }
+                });
+                hits.push((frame, Hit::Capture(CapHit::Entry(usize::MAX))));
+                hits.extend(labels.into_iter().enumerate().map(|(i, _)| {
+                    (RectF::new(frame.x + 6.0, frame.y + 6.0 + i as f32 * MENU_ROW, w - 12.0, MENU_ROW), Hit::Capture(CapHit::FilterEntry(i)))
+                }));
+            }
         }
         self.captures.popup_hits = hits;
     }
@@ -1015,6 +1461,7 @@ fn entries(item: &Item) -> Vec<Act> {
     if !item.video {
         acts.push(Act::Copy);
     }
+    acts.push(Act::Rename);
     acts.extend([Act::Reveal, Act::Delete]);
     acts
 }
@@ -1103,7 +1550,9 @@ impl Painter<'_, '_> {
     }
 
     /// What is typed into the search field `r`, from `x` in it, with a
-    /// button to clear it (returns where that is).
+    /// button to clear it (returns where that is). `edit` is the cursor and
+    /// the other end of the selection while typing: the one caret is drawn
+    /// there and the text scrolls so it stays in view.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn search_text(
         &mut self,
@@ -1111,36 +1560,60 @@ impl Painter<'_, '_> {
         x: f32,
         em: f32,
         query: &str,
-        caret: bool,
+        edit: Option<(usize, usize)>,
         alpha: f32,
         clear_hit: Hit,
     ) -> Option<RectF> {
         let (x, cy) = (r.x + x, r.center().y);
-        let mut end = x;
+        let s = self.s;
+        let face = text::ui();
+        let width = |t: &str| face.measure(t, em * s) / s;
+        // Stays on a char boundary even if the text changed under it.
+        let fit = |i: usize| {
+            let mut i = i.min(query.len());
+            while !query.is_char_boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        let mut caret_x = x - 2.5;
         let mut clear = None;
         if query.is_empty() {
             self.text("Search", x, cy + 4.8, em, theme::TEXT_DIM.alpha(alpha));
         } else {
             let d = (r.h - 6.0).min(28.0);
             let b = RectF::new(r.right() - d - 4.0, cy - d / 2.0, d, d);
-            // The end of a long search stays in view.
-            let room = (b.x - x - 4.0) * self.s;
-            let mut shown = query;
-            while text::ui().measure(shown, em * self.s) > room {
-                let mut rest = shown.chars();
-                rest.next();
-                shown = rest.as_str();
+            let room = b.x - x - 4.0;
+            let cursor = fit(edit.map_or(query.len(), |e| e.0));
+            // Hide letters at the front until the cursor is in view, then
+            // cut the end at the clear button.
+            let mut start = 0;
+            while start < cursor && width(&query[start..cursor]) > room {
+                start += query[start..].chars().next().map_or(1, char::len_utf8);
             }
-            self.text(shown, x, cy + 4.8, em, theme::TEXT.alpha(alpha));
-            end += text::ui().measure(shown, em * self.s) / self.s + 1.5;
+            let mut end = query.len();
+            while end > cursor && width(&query[start..end]) > room {
+                end = query[..end].char_indices().next_back().map_or(0, |(i, _)| i);
+            }
+            if let Some((c, a)) = edit {
+                let (lo, hi) = (fit(c.min(a)).clamp(start, end), fit(c.max(a)).clamp(start, end));
+                if lo < hi {
+                    let sx = x + width(&query[start..lo]);
+                    let sel = RectF::new(sx, cy - 9.0, width(&query[lo..hi]), 18.0);
+                    self.c.fill_rect(self.r(sel), theme::ACCENT.alpha(0.45 * alpha));
+                }
+            }
+            self.text(&query[start..end], x, cy + 4.8, em, theme::TEXT.alpha(alpha));
+            caret_x = x + width(&query[start..cursor]);
             self.icon_button(b, Icon::Close, clear_hit, None);
             clear = Some(b);
         }
-        if caret {
-            // Beside the first letter of "Search", not on it.
-            let end = if query.is_empty() { x - 2.5 } else { end };
-            let caret = RectF::new(end, cy - 8.0, 1.5, 16.0);
-            self.c.fill_rect(self.r(caret), theme::ACCENT.alpha(alpha));
+        if edit.is_some() {
+            // Whole pixels, so it is one sharp line and not a blur.
+            let w = (1.5 * s).round().max(1.0);
+            let cx = (caret_x * s - w / 2.0).round();
+            let caret = RectF::new(cx, ((cy - 8.0) * s).round(), w, (16.0 * s).round());
+            self.c.fill_rect(caret, theme::ACCENT.alpha(alpha));
         }
         clear
     }
@@ -1254,14 +1727,14 @@ mod tests {
     #[test]
     fn the_right_click_menu_offers_what_fits_the_capture() {
         use Act::*;
-        let all = [Edit, Parts, Open, Copy, Reveal, Delete];
+        let all = [Edit, Parts, Open, Copy, Rename, Reveal, Delete];
         assert_eq!(entries(&item(1, true, false)), all);
-        assert_eq!(entries(&item(1, false, true)), [Open, Reveal, Delete]);
+        assert_eq!(entries(&item(1, false, true)), [Open, Rename, Reveal, Delete]);
         let mut s = page(vec![item(1, false, false)]);
         point_at(&mut s, CapHit::Tile(0));
         s.right_click();
         assert_eq!(
-            click(&mut s, CapHit::Entry(3)),
+            click(&mut s, CapHit::Entry(4)),
             vec![Action::Reveal("Krab_1.png".into())]
         );
         assert!(s.captures.popup.is_none());
@@ -1270,6 +1743,37 @@ mod tests {
         s.right_click();
         assert!(s.step_back());
         assert!(!s.step_back());
+    }
+
+    #[test]
+    fn part_icons_are_scoped_to_the_open_capture() {
+        let mut s = page(vec![item(1, true, false)]);
+        click(&mut s, CapHit::Do(Act::Parts, 0));
+        s.show_parts(vec![PartInfo {
+            part: Part::Window(7),
+            label: "Mail".into(),
+            image: "full/window-7.png".into(),
+            crop: None,
+        }]);
+        let icons = || {
+            HashMap::from([(
+                7,
+                Thumb {
+                    w: 1,
+                    h: 1,
+                    px: vec![0xFF12_ABCD],
+                },
+            )])
+        };
+        s.set_part_icons(std::path::Path::new("other"), icons());
+        assert!(s.captures.part_icons.is_empty());
+        s.set_part_icons(std::path::Path::new("full"), icons());
+        let (w, h) = (SIZE.0 as u32, SIZE.1 as u32);
+        let mut buf = vec![0; (w * h) as usize];
+        s.render(&mut buf, w, h, 1.0);
+        assert!(buf.contains(&0xFF12_ABCD));
+        s.close_parts();
+        assert!(s.captures.part_icons.is_empty());
     }
 
     #[test]
@@ -1294,6 +1798,53 @@ mod tests {
         click(&mut s, CapHit::Back);
         frame(&mut s);
         assert!(s.captures.parts.is_none());
+    }
+
+    #[test]
+    fn a_part_menu_defaults_to_the_whole_full_capture() {
+        let mut s = page(vec![item(1, true, false)]);
+        click(&mut s, CapHit::Do(Act::Parts, 0));
+        s.show_parts(vec![PartInfo {
+            part: Part::Monitor(0),
+            label: "Screen".into(),
+            image: "screen.png".into(),
+            crop: None,
+        }]);
+        point_at(&mut s, CapHit::Part(0));
+        s.right_click();
+        assert_eq!(
+            click(&mut s, CapHit::Entry(0)),
+            vec![Action::EditCapture("Krab_1.png".into(), None)]
+        );
+        point_at(&mut s, CapHit::Part(0));
+        s.right_click();
+        assert_eq!(
+            click(&mut s, CapHit::Entry(1)),
+            vec![Action::EditCapture(
+                "Krab_1.png".into(),
+                Some(Part::Monitor(0))
+            )]
+        );
+    }
+
+    #[test]
+    fn full_capture_parts_always_show_their_edit_action() {
+        let mut s = page(vec![item(1, true, false)]);
+        click(&mut s, CapHit::Do(Act::Parts, 0));
+        s.show_parts(vec![PartInfo {
+            part: Part::Monitor(0),
+            label: "Screen".into(),
+            image: "screen.png".into(),
+            crop: None,
+        }]);
+
+        frame(&mut s);
+        let edit_hits = s
+            .hits
+            .iter()
+            .filter(|(_, hit)| *hit == Hit::Capture(CapHit::Part(0)))
+            .count();
+        assert_eq!(edit_hits, 2, "the tile and its visible edit button are clickable");
     }
 
     #[test]

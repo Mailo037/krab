@@ -1434,6 +1434,105 @@ fn render_timing() {
 }
 
 #[test]
+fn list_hover_reveals_covered_pixels_without_changing_the_capture() {
+    let mut o = stacked_windows(Mode::Window);
+    o.opts.precaptured = Some(WindowCache::ready(std::collections::HashMap::from([(
+        2,
+        Arc::new(earlier_window(2).unwrap()),
+    )])));
+    let mut fc = FrameCheck::new(&mut o);
+    let back = o.bars().apps.unwrap().rows[1].1.center();
+    let covered = (100 * W + 150) as usize;
+    o.pointer_moved(back.x, back.y);
+    fc.step(&mut o, "back window in front");
+    assert_eq!(fc.inc[covered], 0xFF65_4321);
+    assert_eq!(o.px[covered], src_px(150, 100));
+    assert!(o.selection().is_none() && o.patch.is_none());
+    assert!(o.preview_job.is_none());
+
+    // Same highlight rectangle, but pointing directly at the desktop must
+    // restore the normal stacking order, including overlapping pixels.
+    o.pointer_moved(70.0, 190.0);
+    fc.step(&mut o, "left list");
+    assert_eq!(fc.inc[covered], src_px(150, 100));
+    o.pointer_moved(back.x, back.y);
+    fc.step(&mut o, "return to list");
+    o.key(Key::Up);
+    fc.step(&mut o, "front row");
+    assert_eq!(fc.inc[covered], src_px(150, 100));
+    o.key(Key::Down);
+    fc.step(&mut o, "back row");
+    assert_eq!(fc.inc[covered], 0xFF65_4321);
+    o.activate(Btn::Kind(Kind::Record));
+    o.pointer_moved(back.x, back.y);
+    fc.step(&mut o, "recording follows live stacking order");
+    assert_eq!(fc.inc[covered], src_px(150, 100));
+}
+
+#[test]
+fn hover_clips_a_large_window_and_leaves_the_picker_on_top() {
+    let mut o = stacked_windows(Mode::Window);
+    let back = &mut o.windows[1];
+    back.full = RectI::new(-200, 0, W as i32 + 200, H as i32);
+    back.rect = RectI::new(0, 0, W as i32, H as i32);
+    let img = WindowImage {
+        w: W + 200,
+        h: H,
+        px: (0..(W + 200) * H).map(|i| src_px(i % (W + 200), i / (W + 200))).collect(),
+    };
+    o.opts.precaptured = Some(WindowCache::ready(std::collections::HashMap::from([(
+        2, Arc::new(img),
+    )])));
+    let row = o.bars().apps.unwrap().rows[1].1.center();
+    o.pointer_moved(row.x, row.y);
+    let mut buf = vec![0; (W * H) as usize];
+    o.render(&mut buf, W, H);
+    for (x, y) in [(150, 100), (970, 680)] {
+        assert_eq!(buf[(y * W + x) as usize], src_px(x + 200, y));
+    }
+    let (x, y) = (row.x as u32, row.y as u32);
+    assert_ne!(buf[(y * W + x) as usize], src_px(x + 200, y));
+    let (screen, _, _) = o.take_screen();
+    assert_eq!(screen[(100 * W + 150) as usize], src_px(150, 100));
+}
+
+#[test]
+fn remote_hover_ignores_late_results_and_picks_the_previewed_image() {
+    let mut o = stacked_windows(Mode::Window);
+    let mut fc = FrameCheck::new(&mut o);
+    let wait = |o: &mut Overlay| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while o.preview_job.is_some() && Instant::now() < end {
+            assert!(o.next_wakeup().is_some());
+            o.tick();
+            std::thread::yield_now();
+        }
+        assert!(o.preview_job.is_none());
+    };
+    o.set_remote_preview(Some(2));
+    fc.step(&mut o, "request window");
+    assert!(o.preview_job.is_some());
+    o.set_remote_preview(Some(1));
+    wait(&mut o);
+    fc.step(&mut o, "moved on before the result arrived");
+    let covered = (100 * W + 150) as usize;
+    assert_eq!(fc.inc[covered], src_px(150, 100));
+
+    o.set_remote_preview(Some(2));
+    fc.step(&mut o, "request again");
+    wait(&mut o);
+    fc.step(&mut o, "remote window ready");
+    assert_eq!(fc.inc[covered], 0xFF12_3456);
+    o.opts.grab_window = Some(earlier_window);
+    assert!(o.select_window_id(2));
+    assert_eq!(o.px[covered], 0xFF12_3456);
+    o.set_remote_preview(None);
+    o.clear_selection();
+    fc.step(&mut o, "restore after remote selection");
+    assert_eq!(o.px[covered], src_px(150, 100));
+}
+
+#[test]
 fn isolated_windows_render_incrementally_like_full_frames() {
     let mut o = stacked_windows(Mode::Window);
     let mut fc = FrameCheck::new(&mut o);
@@ -2707,21 +2806,25 @@ fn test_icon(id: u64) -> Option<WindowImage> {
 /// Window mode with `n` windows titled "app 1" and so on, side by side along
 /// the bottom, and one without a title on top.
 fn app_overlay(n: u64, kind: Kind) -> Overlay {
+    app_overlay_with_ids(n, kind, 0)
+}
+
+fn app_overlay_with_ids(n: u64, kind: Kind, offset: u64) -> Overlay {
     let mut wins = vec![WinInfo {
         rect: RectI::new(0, 760, 1000, 40),
         title: String::new(),
-        id: 99,
+        id: offset + 99,
     }];
     wins.extend((1..=n).map(|id| WinInfo {
         rect: RectI::new(id as i32 * 40, 500, 30, 100),
         title: format!("app {id}"),
-        id,
+        id: offset + id,
     }));
     // Behind the first one.
     wins.push(WinInfo {
         rect: RectI::new(42, 510, 20, 50),
         title: "behind".into(),
-        id: 50,
+        id: offset + 50,
     });
     let opts = Options {
         window_icon: Some(test_icon),
@@ -2760,6 +2863,109 @@ fn a_window_is_picked_from_the_list() {
 }
 
 #[test]
+fn window_pickers_share_groups_and_route_previews_and_picks() {
+    let windows = [
+        WinInfo {
+            rect: RectI::new(50, 500, 140, 120),
+            title: "Right".into(),
+            id: 1,
+        },
+        WinInfo {
+            rect: RectI::new(-950, 500, 140, 120),
+            title: "Left".into(),
+            id: 2,
+        },
+        WinInfo {
+            rect: RectI::new(-90, 400, 110, 60),
+            title: "Across".into(),
+            id: 3,
+        },
+    ];
+    let shared = Shared {
+        mode: Mode::Window,
+        kind: Kind::Snip,
+        delay: 3,
+        lifetime: None,
+    };
+    let opts = Options {
+        quick_copy: true,
+        ..Options::default()
+    };
+    let mut left = shot();
+    left.native.x = -(W as i32);
+    left.scale = 1.5;
+    let mut a = Overlay::new(shot(), &windows, opts.clone(), shared);
+    let mut b = Overlay::new(left, &windows, opts, shared);
+    Overlay::link_apps([&mut a, &mut b].into_iter());
+    assert_eq!(listed(&a), ["Right", "Left", "Across"]);
+    assert_eq!(listed(&a), listed(&b));
+    let list = a.bars().apps.unwrap();
+    assert_eq!(list.headers.len(), 2);
+    assert_eq!(list.headers[0].0, 0);
+    assert_eq!(list.headers[1].0, 1);
+    let header = list.headers[1].1.center();
+    click(&mut a, (header.x, header.y));
+    assert!(a.app_preview().is_none());
+    assert!(a.take_remote_pick().is_none());
+    assert!(!a.has_selection());
+
+    let row = list.rows[1].1.center();
+    a.pointer_moved(row.x, row.y);
+    assert_eq!(a.app_preview(), Some((1, 2)));
+    b.set_remote_preview(Some(2));
+    let mut buf = vec![0; (W * H) as usize];
+    let pixel = (550 * W + 100) as usize;
+    a.render(&mut buf, W, H);
+    assert_eq!(buf[pixel], render::dim(src_px(100, 550)));
+    b.render(&mut buf, W, H);
+    assert_eq!(buf[pixel], src_px(100, 550));
+    b.set_remote_preview(None);
+    b.render(&mut buf, W, H);
+    assert_eq!(buf[pixel], render::dim(src_px(100, 550)));
+
+    click(&mut a, (row.x, row.y));
+    assert_eq!(a.take_remote_pick(), Some((1, 2)));
+    assert!(a.take_remote_pick().is_none());
+    assert!(!a.has_selection());
+    assert!(b.select_window_id(2));
+    assert_eq!(b.selection(), Some(RectI::new(50, 500, 140, 120)));
+    let (kind, img) = finished(&mut b);
+    assert_eq!(kind, Finish::Copy);
+    assert_eq!((img.w, img.h), (140, 120));
+}
+
+#[test]
+fn grouped_window_list_scrolls_by_app_and_skips_headings() {
+    let mut a = app_overlay(15, Kind::Record);
+    // Distinct handles for the second screen, even for identical titles.
+    let mut b = app_overlay_with_ids(2, Kind::Record, 100);
+    Overlay::link_apps([&mut a, &mut b].into_iter());
+    let list = a.bars().apps.unwrap();
+    assert_eq!(list.headers.len(), 1);
+    let row = list.rows[0].1.center();
+    a.pointer_moved(row.x, row.y);
+    a.scroll(-100.0);
+    let list = a.bars().apps.unwrap();
+    assert_eq!(list.headers.len(), 2);
+    assert_eq!(list.headers[0].0, 0);
+    assert_eq!(list.headers[1].0, 1);
+    assert_eq!(a.apps[list.rows.last().unwrap().0].id, 102);
+    a.scroll(100.0);
+    a.key(Key::Up);
+    assert_eq!(a.app_preview(), Some((1, 102)));
+    a.key(Key::Down);
+    assert_eq!(a.app_preview(), Some((0, 1)));
+    for _ in 0..15 {
+        a.key(Key::Down);
+    }
+    assert_eq!(a.app_preview(), Some((1, 101)));
+    let list = a.bars().apps.unwrap();
+    assert!(list.rows.iter().any(|(i, _)| Some(*i) == a.app_hover));
+    a.key(Key::Enter);
+    assert_eq!(a.take_remote_pick(), Some((1, 101)));
+}
+
+#[test]
 fn the_list_only_shows_in_window_mode() {
     let mut o = app_overlay(2, Kind::Snip);
     o.key(Key::Char('r'));
@@ -2795,9 +3001,7 @@ fn the_list_is_used_with_wheel_and_keys() {
     assert_eq!(o.selection(), Some(RectI::new(80, 500, 30, 100)));
 }
 
-#[test]
-fn icons_arrive_in_the_background() {
-    let mut o = app_overlay(3, Kind::Snip);
+fn render_with_icons(o: &mut Overlay) -> Vec<u32> {
     let mut buf = vec![0u32; (W * H) as usize];
     o.render(&mut buf, W, H);
     let end = Instant::now() + Duration::from_secs(5);
@@ -2806,13 +3010,44 @@ fn icons_arrive_in_the_background() {
         o.tick();
     }
     o.render(&mut buf, W, H);
+    buf
+}
+
+#[test]
+fn grouped_rows_show_app_icons_and_continuous_guides() {
+    let mut a = app_overlay(2, Kind::Record);
+    let mut b = app_overlay_with_ids(2, Kind::Record, 100);
+    Overlay::link_apps([&mut a, &mut b].into_iter());
+    for overlay in [&mut a, &mut b] {
+        overlay.px.fill(0xFF28_2828);
+        let buf = render_with_icons(overlay);
+        let pixel = |x: f32, y: f32| buf[(y as u32 * W + x as u32) as usize];
+        let list = overlay.bars().apps.unwrap();
+        for &(i, r) in &list.rows {
+            let id = overlay.apps[i].id as u32;
+            assert_eq!(pixel(r.x + 38.0, r.center().y), 0xFF00_0000 | id);
+        }
+        for group in list.rows.chunks_exact(2) {
+            let first = group[0].1;
+            let x = first.x + 16.0;
+            for y in first.center().y as u32..group[1].1.center().y as u32 {
+                assert_ne!(pixel(x, y as f32), pixel(x + 2.0, y as f32));
+            }
+        }
+    }
+}
+
+#[test]
+fn icons_arrive_in_the_background() {
+    let mut o = app_overlay(3, Kind::Snip);
+    let buf = render_with_icons(&mut o);
     let r = o.bars().apps.unwrap().rows[1].1;
     let (x, y) = (r.x as u32 + 16, r.center().y as u32);
     assert_eq!(buf[(y * W + x) as usize], 0xFF00_0002);
     let without: Vec<u64> = o
         .apps
         .iter()
-        .filter(|a| a.icon.is_none())
+        .filter(|a| a.icon.get().is_some_and(Option::is_none))
         .map(|a| a.id)
         .collect();
     assert_eq!(without, [3]);

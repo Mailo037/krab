@@ -44,7 +44,7 @@ const RAIL: f32 = 60.0;
 /// How long the navigation takes to open or close.
 const SLIDE: Duration = Duration::from_millis(220);
 /// Space between the panel and the window edge.
-const MARGIN: f32 = 12.0;
+const MARGIN: f32 = 8.0;
 /// Height of the soft edge where scrolled content is cut off.
 const FADE: f32 = 24.0;
 /// The one corner radius, and the small one for key caps.
@@ -61,6 +61,52 @@ const CONTROL: Color = Color::rgba(255, 255, 255, 16);
 const CONTROL_HOVER: Color = titlebar::HOVER;
 /// The picked option of a choice: light, so orange stays for switches.
 const SELECTED: Color = Color::rgba(255, 255, 255, 46);
+
+pub(super) fn edit_selection(_text: &str, cursor: usize, anchor: usize) -> (usize, usize) {
+    if cursor <= anchor { (cursor, anchor) } else { (anchor, cursor) }
+}
+
+pub(super) fn edit_insert(text: &mut String, cursor: &mut usize, anchor: &mut usize, input: &str) {
+    let input: String = input.chars().filter(|c| !c.is_control()).collect();
+    if input.is_empty() { return; }
+    let (start, end) = edit_selection(text, *cursor, *anchor);
+    text.replace_range(start..end, &input);
+    *cursor = start + input.len();
+    *anchor = *cursor;
+}
+
+pub(super) fn edit_delete(text: &mut String, cursor: &mut usize, anchor: &mut usize, forward: bool) {
+    let (start, end) = edit_selection(text, *cursor, *anchor);
+    if start != end {
+        text.replace_range(start..end, "");
+        *cursor = start;
+    } else if forward {
+        if let Some(ch) = text[start..].chars().next() {
+            text.replace_range(start..start + ch.len_utf8(), "");
+        }
+    } else if start > 0 {
+        let prev = text[..start].char_indices().next_back().map_or(0, |(i, _)| i);
+        text.replace_range(prev..start, "");
+        *cursor = prev;
+    }
+    *anchor = *cursor;
+}
+
+pub(super) fn edit_move(text: &str, cursor: &mut usize, anchor: &mut usize, right: bool, extend: bool) {
+    let mut to = *cursor;
+    if right {
+        to += text[to..].chars().next().map_or(0, char::len_utf8);
+    } else {
+        to = text[..to].char_indices().next_back().map_or(0, |(i, _)| i);
+    }
+    if extend {
+        *cursor = to;
+    } else {
+        let (start, end) = edit_selection(text, *cursor, *anchor);
+        *cursor = if *cursor != *anchor { if right { end } else { start } } else { to };
+        *anchor = *cursor;
+    }
+}
 
 /// What the app has to do after an input.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +130,10 @@ pub enum Action {
     /// Show a file in its folder.
     Reveal(PathBuf),
     CopyCapture(PathBuf),
+    /// Rename a capture file and keep its history/full-capture index in sync.
+    RenameCapture(PathBuf, String),
+    /// Copy one screen or window from a full capture.
+    CopyPart { image: PathBuf, crop: Option<crate::geom::RectI> },
     DeleteCapture(PathBuf),
     /// List what is in the full capture in this folder (see `show_parts`).
     ShowParts(PathBuf),
@@ -446,12 +496,14 @@ pub struct Settings {
     nav: usize,
     /// What is typed into the search field, and whether keys go there.
     query: String,
+    query_cursor: usize,
+    query_anchor: usize,
     typing: bool,
     /// Editing the custom default lifetime input field.
     editing_lifetime: bool,
     lifetime_buf: String,
-    /// First typed character replaces the pre-filled value.
-    lifetime_fresh: bool,
+    lifetime_cursor: usize,
+    lifetime_anchor: usize,
     captures: Captures,
 }
 
@@ -485,10 +537,13 @@ impl Settings {
             nav_scroll: Scroll::default(),
             nav: SHORTCUTS,
             query: String::new(),
+            query_cursor: 0,
+            query_anchor: 0,
             typing: false,
             editing_lifetime: false,
             lifetime_buf: String::new(),
-            lifetime_fresh: false,
+            lifetime_cursor: 0,
+            lifetime_anchor: 0,
             captures: Captures::default(),
         }
     }
@@ -497,9 +552,13 @@ impl Settings {
     pub fn show(&mut self, page: usize) {
         self.nav = page;
         self.query.clear();
+        self.query_cursor = 0;
+        self.query_anchor = 0;
         self.typing = false;
         self.editing_lifetime = false;
         self.lifetime_buf.clear();
+        self.lifetime_cursor = 0;
+        self.lifetime_anchor = 0;
         self.close_popup();
         self.close_parts();
         self.page_scroll.pos = 0.0;
@@ -784,6 +843,11 @@ impl Settings {
     /// starts moving the window.
     pub fn press(&mut self) -> Option<Action> {
         let p = self.pointer?;
+        // A popup is modal. Do not let a drag on the title bar or an edge move
+        // the whole settings window while the menu is open.
+        if self.captures.popup.is_some() {
+            return None;
+        }
         if let Some(edge) = self.resize_edge() {
             return Some(Action::ResizeWindow(edge));
         }
@@ -793,14 +857,19 @@ impl Settings {
 
     /// Whether keys go to a text field.
     pub fn is_typing(&self) -> bool {
-        self.typing || self.editing_lifetime || self.is_finding()
+        self.typing
+            || self.editing_lifetime
+            || self.is_finding()
+            || self.is_renaming()
+            || self.capture_typing()
     }
 
     fn commit_lifetime(&mut self) -> Option<Action> {
         self.editing_lifetime = false;
-        self.lifetime_fresh = false;
         let parsed = crate::lifetime::parse_positive(&self.lifetime_buf);
         self.lifetime_buf.clear();
+        self.lifetime_cursor = 0;
+        self.lifetime_anchor = 0;
         self.dirty = true;
         if let Some(secs) = parsed {
             if secs != self.cfg.lifetime_seconds {
@@ -820,13 +889,19 @@ impl Settings {
                 .filter(|c| c.is_ascii_digit() || matches!(c.to_ascii_lowercase(), 's' | 'm' | 'h'))
                 .collect();
             if !valid.is_empty() {
-                if self.lifetime_fresh {
-                    self.lifetime_buf.clear();
-                    self.lifetime_fresh = false;
-                }
                 for ch in valid.chars() {
-                    if self.lifetime_buf.len() < 10 {
-                        self.lifetime_buf.push(ch);
+                    let (start, end) = edit_selection(
+                        &self.lifetime_buf,
+                        self.lifetime_cursor,
+                        self.lifetime_anchor,
+                    );
+                    if self.lifetime_buf.len() - (end - start) + ch.len_utf8() <= 10 {
+                        edit_insert(
+                            &mut self.lifetime_buf,
+                            &mut self.lifetime_cursor,
+                            &mut self.lifetime_anchor,
+                            &ch.to_string(),
+                        );
                     }
                 }
                 self.dirty = true;
@@ -836,13 +911,24 @@ impl Settings {
         if self.is_finding() && !text.is_empty() {
             return self.find_input(&text);
         }
+        if self.is_renaming() {
+            return self.rename_input(&text);
+        }
+        if self.capture_typing() && !text.is_empty() {
+            return self.capture_find_input(&text);
+        }
         if self.recording.is_some() || self.captures.popup.is_some() {
             return;
         }
         if text.is_empty() || (self.query.is_empty() && text.trim().is_empty()) {
             return;
         }
-        self.query.push_str(&text);
+        edit_insert(
+            &mut self.query,
+            &mut self.query_cursor,
+            &mut self.query_anchor,
+            &text,
+        );
         self.typing = true;
         self.page_scroll.pos = 0.0;
         self.dirty = true;
@@ -853,7 +939,6 @@ impl Settings {
     pub fn step_back(&mut self) -> bool {
         if self.editing_lifetime {
             self.editing_lifetime = false;
-            self.lifetime_fresh = false;
             self.lifetime_buf.clear();
             self.dirty = true;
             return true;
@@ -861,9 +946,18 @@ impl Settings {
         if self.close_popup() {
             return true;
         }
+        if self.capture_typing() {
+            self.captures.capture_typing = false;
+            self.captures.capture_find.clear();
+            self.page_scroll.pos = 0.0;
+            self.dirty = true;
+            return true;
+        }
         if self.typing || !self.query.is_empty() {
             self.typing = false;
             self.query.clear();
+            self.query_cursor = 0;
+            self.query_anchor = 0;
             self.page_scroll.pos = 0.0;
             return true;
         }
@@ -974,7 +1068,9 @@ impl Settings {
             Hit::LifetimeInput => {
                 self.editing_lifetime = true;
                 self.lifetime_buf = self.cfg.lifetime_seconds.to_string();
-                self.lifetime_fresh = true;
+                // All selected, so the first typed letter replaces it.
+                self.lifetime_cursor = self.lifetime_buf.len();
+                self.lifetime_anchor = 0;
             }
             Hit::Options(choice) => {
                 let under = self.hits.iter().find(|(_, h)| *h == hit);
@@ -991,6 +1087,8 @@ impl Settings {
             }
             Hit::ClearSearch => {
                 self.query.clear();
+                self.query_cursor = 0;
+                self.query_anchor = 0;
                 self.typing = true;
                 self.page_scroll.pos = 0.0;
             }
@@ -1044,10 +1142,66 @@ impl Settings {
                     KeyCode::Backspace => {
                         if ctrl {
                             self.lifetime_buf.clear();
+                            self.lifetime_cursor = 0;
+                            self.lifetime_anchor = 0;
                         } else {
-                            self.lifetime_buf.pop();
+                            edit_delete(&mut self.lifetime_buf, &mut self.lifetime_cursor, &mut self.lifetime_anchor, false);
                         }
-                        self.lifetime_fresh = false;
+                        self.dirty = true;
+                    }
+                    KeyCode::Delete => {
+                        edit_delete(&mut self.lifetime_buf, &mut self.lifetime_cursor, &mut self.lifetime_anchor, true);
+                        self.dirty = true;
+                    }
+                    KeyCode::ArrowLeft => edit_move(&self.lifetime_buf, &mut self.lifetime_cursor, &mut self.lifetime_anchor, false, mods.shift),
+                    KeyCode::ArrowRight => edit_move(&self.lifetime_buf, &mut self.lifetime_cursor, &mut self.lifetime_anchor, true, mods.shift),
+                    KeyCode::Home => { self.lifetime_cursor = 0; if !mods.shift { self.lifetime_anchor = 0; } }
+                    KeyCode::End => { self.lifetime_cursor = self.lifetime_buf.len(); if !mods.shift { self.lifetime_anchor = self.lifetime_cursor; } }
+                    KeyCode::KeyA if ctrl => { self.lifetime_anchor = 0; self.lifetime_cursor = self.lifetime_buf.len(); }
+                    _ => {}
+                }
+                return Vec::new();
+            }
+            if self.capture_typing() {
+                match code {
+                    KeyCode::Backspace => self.capture_find_backspace(ctrl),
+                    KeyCode::Delete => edit_delete(
+                        &mut self.captures.capture_find,
+                        &mut self.captures.capture_find_cursor,
+                        &mut self.captures.capture_find_anchor,
+                        true,
+                    ),
+                    KeyCode::ArrowLeft => edit_move(
+                        &self.captures.capture_find,
+                        &mut self.captures.capture_find_cursor,
+                        &mut self.captures.capture_find_anchor,
+                        false,
+                        mods.shift,
+                    ),
+                    KeyCode::ArrowRight => edit_move(
+                        &self.captures.capture_find,
+                        &mut self.captures.capture_find_cursor,
+                        &mut self.captures.capture_find_anchor,
+                        true,
+                        mods.shift,
+                    ),
+                    KeyCode::Home => {
+                        self.captures.capture_find_cursor = 0;
+                        if !mods.shift { self.captures.capture_find_anchor = 0; }
+                    }
+                    KeyCode::End => {
+                        self.captures.capture_find_cursor = self.captures.capture_find.len();
+                        if !mods.shift { self.captures.capture_find_anchor = self.captures.capture_find_cursor; }
+                    }
+                    KeyCode::KeyA if ctrl => {
+                        self.captures.capture_find_anchor = 0;
+                        self.captures.capture_find_cursor = self.captures.capture_find.len();
+                    }
+                    KeyCode::Escape => {
+                        self.captures.capture_typing = false;
+                        self.captures.capture_find.clear();
+                        self.captures.capture_find_cursor = 0;
+                        self.captures.capture_find_anchor = 0;
                         self.dirty = true;
                     }
                     _ => {}
@@ -1055,6 +1209,49 @@ impl Settings {
                 return Vec::new();
             }
             if self.captures.popup.is_some() {
+                if self.is_renaming() {
+                    match code {
+                        KeyCode::Enter | KeyCode::NumpadEnter => {
+                            return self.click_capture(CapHit::Confirm);
+                        }
+                        KeyCode::Backspace => {
+                            self.rename_backspace(ctrl);
+                        }
+                        KeyCode::Delete => {
+                            if let Some(captures::Popup::Rename { value, .. }) = &mut self.captures.popup {
+                                edit_delete(value, &mut self.captures.rename_cursor, &mut self.captures.rename_anchor, true);
+                            }
+                        }
+                        KeyCode::ArrowLeft => {
+                            if let Some(captures::Popup::Rename { value, .. }) = &self.captures.popup {
+                                edit_move(value, &mut self.captures.rename_cursor, &mut self.captures.rename_anchor, false, mods.shift);
+                            }
+                        }
+                        KeyCode::ArrowRight => {
+                            if let Some(captures::Popup::Rename { value, .. }) = &self.captures.popup {
+                                edit_move(value, &mut self.captures.rename_cursor, &mut self.captures.rename_anchor, true, mods.shift);
+                            }
+                        }
+                        KeyCode::Home => {
+                            self.captures.rename_cursor = 0;
+                            if !mods.shift { self.captures.rename_anchor = 0; }
+                        }
+                        KeyCode::End => {
+                            if let Some(captures::Popup::Rename { value, .. }) = &self.captures.popup {
+                                self.captures.rename_cursor = value.len();
+                                if !mods.shift { self.captures.rename_anchor = self.captures.rename_cursor; }
+                            }
+                        }
+                        KeyCode::KeyA if ctrl => {
+                            if let Some(captures::Popup::Rename { value, .. }) = &self.captures.popup {
+                                self.captures.rename_anchor = 0;
+                                self.captures.rename_cursor = value.len();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Vec::new();
+                }
                 return self.popup_key(code, ctrl);
             }
             match code {
@@ -1069,12 +1266,24 @@ impl Settings {
                 KeyCode::Backspace if self.typing => {
                     if ctrl {
                         self.query.clear();
+                        self.query_cursor = 0;
+                        self.query_anchor = 0;
                     } else {
-                        self.query.pop();
+                        edit_delete(&mut self.query, &mut self.query_cursor, &mut self.query_anchor, false);
                     }
                     self.page_scroll.pos = 0.0;
                     self.dirty = true;
                 }
+                KeyCode::Delete if self.typing => {
+                    edit_delete(&mut self.query, &mut self.query_cursor, &mut self.query_anchor, true);
+                    self.page_scroll.pos = 0.0;
+                    self.dirty = true;
+                }
+                KeyCode::ArrowLeft if self.typing => edit_move(&self.query, &mut self.query_cursor, &mut self.query_anchor, false, mods.shift),
+                KeyCode::ArrowRight if self.typing => edit_move(&self.query, &mut self.query_cursor, &mut self.query_anchor, true, mods.shift),
+                KeyCode::Home if self.typing => { self.query_cursor = 0; if !mods.shift { self.query_anchor = 0; } }
+                KeyCode::End if self.typing => { self.query_cursor = self.query.len(); if !mods.shift { self.query_anchor = self.query_cursor; } }
+                KeyCode::KeyA if self.typing && ctrl => { self.query_anchor = 0; self.query_cursor = self.query.len(); }
                 _ => {}
             }
             return Vec::new();
@@ -1285,7 +1494,7 @@ impl Settings {
             ..controls[0].0
         };
         if p.hover == Some(Hit::Sidebar) {
-            p.c.fill_rrect(p.r(bar), bar.h / 2.0 * scale, CONTROL_HOVER);
+            p.c.fill_rrect(p.r(bar), RADIUS * scale, CONTROL_HOVER);
         }
         let at = p.pt(bar.center());
         icons::draw(p.c, Icon::Sidebar, at, 16.0 * scale, theme::TEXT_DIM);
@@ -1307,8 +1516,8 @@ impl Settings {
         if label <= 0.0 {
             return;
         }
-        let (query, typing) = (&self.query, self.typing);
-        let clear = p.search_text(r, 36.0, 13.5, query, typing, label, Hit::ClearSearch);
+        let edit = self.typing.then_some((self.query_cursor, self.query_anchor));
+        let clear = p.search_text(r, 36.0, 13.5, &self.query, edit, label, Hit::ClearSearch);
         self.hits.extend(clear.map(|r| (r, Hit::ClearSearch)));
     }
 
@@ -1538,12 +1747,38 @@ impl Settings {
                     !crate::lifetime::SETTINGS_PRESETS.contains(&self.cfg.lifetime_seconds);
                 if self.editing_lifetime {
                     p.c.fill_rrect(p.r(input), input.h / 2.0 * p.s, theme::ACCENT.alpha(0.22));
-                    let label = if self.lifetime_buf.is_empty() {
-                        "...".to_string()
+                    if self.lifetime_buf.is_empty() {
+                        p.centered("...", input, 12.5, theme::TEXT);
                     } else {
-                        format!("{}|", self.lifetime_buf)
-                    };
-                    p.centered(&label, input, 12.5, theme::TEXT);
+                        let buf = &self.lifetime_buf;
+                        let cursor = self.lifetime_cursor.min(buf.len());
+                        let anchor = self.lifetime_anchor.min(buf.len());
+                        let face = text::ui();
+                        let em = 12.5 * p.s;
+                        let x = input.center().x * p.s - face.measure(buf, em) / 2.0;
+                        let (lo, hi) = (cursor.min(anchor), cursor.max(anchor));
+                        if lo < hi {
+                            let sel = RectF::new(
+                                x + face.measure(&buf[..lo], em),
+                                (input.center().y - 9.0) * p.s,
+                                face.measure(&buf[lo..hi], em),
+                                18.0 * p.s,
+                            );
+                            p.c.fill_rect(sel, theme::ACCENT.alpha(0.45));
+                        }
+                        let baseline = face.baseline_for_center(input.center().y * p.s, em);
+                        face.draw(p.c, buf, x, baseline, em, theme::TEXT);
+                        // Whole pixels, so it is one sharp line and not a blur.
+                        let w = (1.5 * p.s).round().max(1.0);
+                        let caret_x = (x + face.measure(&buf[..cursor], em) - w / 2.0).round();
+                        let caret = RectF::new(
+                            caret_x,
+                            ((input.center().y - 8.0) * p.s).round(),
+                            w,
+                            (16.0 * p.s).round(),
+                        );
+                        p.c.fill_rect(caret, theme::ACCENT);
+                    }
                 } else {
                     let fill = if is_custom {
                         SELECTED
@@ -1946,7 +2181,7 @@ mod tests {
             frame(&mut s);
             for (r, h) in &s.hits {
                 assert!(
-                    r.x >= 0.0 && r.right() <= SIZE.0 - 12.0 && r.bottom() <= SIZE.1 - 12.0,
+                    r.x >= 0.0 && r.right() <= SIZE.0 - MARGIN && r.bottom() <= SIZE.1 - MARGIN,
                     "{h:?} on page {page} leaves the panel: {r:?}"
                 );
             }

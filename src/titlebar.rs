@@ -85,7 +85,7 @@ pub fn draw_controls(
                 Control::Close => theme::DANGER,
                 _ => HOVER,
             };
-            c.fill_rrect(px(r), r.h / 2.0 * s, col);
+            c.fill_squircle(px(r), col);
         }
         // Out of the way until they are needed.
         let ink = if over { theme::TEXT } else { theme::TEXT_DIM };

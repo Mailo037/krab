@@ -136,6 +136,19 @@ pub fn forget(path: &Path) {
     let _ = write(&dir, &entries);
 }
 
+/// Keep a remembered capture pointed at its renamed file.
+pub fn rename(old: &Path, new: &Path) {
+    let dir = dir();
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = read(&dir);
+    for entry in &mut entries {
+        if entry.path == old {
+            entry.path = new.to_path_buf();
+        }
+    }
+    let _ = write(&dir, &entries);
+}
+
 /// Forget everything and delete the cached copies.
 pub fn clear() {
     clear_in(&dir());

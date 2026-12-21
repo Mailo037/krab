@@ -317,6 +317,11 @@ impl WindowCache {
             .collect()
     }
 
+    /// Already rendered pixels, without waiting for a queued window.
+    pub(crate) fn ready_image(&self, id: u64) -> Option<Arc<WindowImage>> {
+        self.0.state.lock().ok()?.done.get(&id)?.clone()
+    }
+
     /// Window `id` as it was rendered in advance. Waits while it is still
     /// queued or being rendered (moving it to the front of the queue).
     /// `None` when it was not planned, could not be rendered, or takes too

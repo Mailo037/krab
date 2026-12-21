@@ -55,6 +55,7 @@ pub enum Pixels {
         shots: Vec<Shot>,
         windows: Vec<WinInfo>,
         cache: Option<WindowCache>,
+        icons: WindowCache,
     },
     /// The same as in this folder: an old capture was edited again.
     Same(PathBuf),
@@ -95,6 +96,10 @@ fn window_file(id: u64) -> String {
     format!("window-{id}.png")
 }
 
+pub(crate) fn icon_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("icon-{id}.png"))
+}
+
 /// Only one thread at a time writes or cleans up.
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -128,6 +133,20 @@ pub fn index(root: &Path) -> HashMap<PathBuf, PathBuf> {
         .into_iter()
         .filter_map(|dir| Some((read(&dir)?.picture, dir)))
         .collect()
+}
+
+/// Update the picture path stored in a full-capture index after a rename.
+pub fn rename_picture(root: &Path, old: &Path, new: &Path) {
+    for dir in folders(root) {
+        let Some(mut index) = read(&dir) else { continue };
+        if index.picture != old {
+            continue;
+        }
+        index.picture = new.to_path_buf();
+        if let Ok(bytes) = serde_json::to_vec(&index) {
+            let _ = std::fs::write(dir.join(INDEX), bytes);
+        }
+    }
 }
 
 fn size_of(dir: &Path) -> u64 {
@@ -166,9 +185,12 @@ fn write_png(path: &Path, w: u32, h: u32, bytes: &[u8], alpha: bool) -> Result<(
 /// fit into `limit` bytes.
 pub fn save(root: &Path, picture: &Path, p: Pending, limit: u64) -> Result<PathBuf, String> {
     // Waits for the last windows to be rendered, so before taking the lock.
-    let rendered = match &p.pixels {
-        Pixels::Fresh { cache, .. } => cache.as_ref().map(WindowCache::all).unwrap_or_default(),
-        Pixels::Same(_) => HashMap::new(),
+    let (rendered, icons) = match &p.pixels {
+        Pixels::Fresh { cache, icons, .. } => (
+            cache.as_ref().map(WindowCache::all).unwrap_or_default(),
+            icons.all(),
+        ),
+        Pixels::Same(_) => (HashMap::new(), HashMap::new()),
     };
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // The name is the time, so two in one millisecond must not share it.
@@ -182,7 +204,7 @@ pub fn save(root: &Path, picture: &Path, p: Pending, limit: u64) -> Result<PathB
     };
     let tmp = root.join(format!("{PARTIAL}{stamp}"));
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let done = fill(&tmp, picture, p, rendered)
+    let done = fill(&tmp, picture, p, rendered, icons)
         .and_then(|()| std::fs::rename(&tmp, &dir).map_err(|e| e.to_string()));
     if let Err(e) = done {
         let _ = std::fs::remove_dir_all(&tmp);
@@ -203,6 +225,7 @@ fn fill(
     picture: &Path,
     p: Pending,
     rendered: HashMap<u64, Arc<WindowImage>>,
+    icons: HashMap<u64, Arc<WindowImage>>,
 ) -> Result<(), String> {
     let index = match p.pixels {
         Pixels::Same(from) => copy_from(dir, picture, &from, p.edit)?,
@@ -225,6 +248,12 @@ fn fill(
             }
             let mut list = Vec::with_capacity(windows.len());
             for w in windows {
+                // Optional sidecars keep old captures readable. Re-edits copy
+                // them along with the window images, even after the app exits.
+                if let Some(icon) = icons.get(&w.id) {
+                    let rgba = crate::gfx::premul_argb_to_rgba(&icon.px);
+                    let _ = write_png(&icon_path(dir, w.id), icon.w, icon.h, &rgba, true);
+                }
                 let image = rendered.get(&w.id).is_some_and(|img| {
                     // Premultiplied, exactly as rendered.
                     let mut rgba = Vec::with_capacity(img.px.len() * 4);
@@ -494,6 +523,14 @@ mod tests {
                     win(7, "Below", RectI::new(5, 5, 20, 10)),
                 ],
                 cache: Some(WindowCache::ready(HashMap::from([(7, Arc::new(img))]))),
+                icons: WindowCache::ready(HashMap::from([(
+                    7,
+                    Arc::new(WindowImage {
+                        w: 2,
+                        h: 1,
+                        px: vec![0x8040_2010, 0xFF11_2233],
+                    }),
+                )])),
             },
             edit: edit(x),
         }
@@ -521,6 +558,12 @@ mod tests {
         assert_eq!(labels, ["Screen", "Top", "Below"]);
         assert_eq!(parts[1].crop, Some(RectI::new(0, 0, 10, 10)));
         assert_eq!(parts[2].crop, None, "rendered on its own");
+        let saved_icon = |dir: &Path| {
+            let icons = crate::gallery::part_icons(dir, vec![(7, "Below".into())]);
+            assert_eq!(icons[&7].px, [0x8040_2010, 0xFF11_2233]);
+        };
+        saved_icon(&saved);
+        assert!(!icon_path(&saved, 6).exists());
 
         // Edited again: a second picture with the same pixels.
         let second = dir.join("b.png");
@@ -532,6 +575,7 @@ mod tests {
         let other = save(&root, &second, again, u64::MAX).unwrap();
         remove(&root, &picture);
         assert!(!saved.exists());
+        saved_icon(&other);
         let (cap, e) = load(&other).unwrap();
         assert_eq!(cap.shots[0].px, shot().px);
         assert_eq!(e.rect.x, 9.0);
