@@ -179,6 +179,42 @@ impl Item {
     }
 }
 
+/// Rename a capture's file and everything that refers to it. May wait for a
+/// full capture to be written, so not for the UI thread.
+pub fn rename(old: &Path, requested: &str) -> Result<(), String> {
+    rename_in(&crate::history::dir(), old, requested)
+}
+
+fn rename_in(history: &Path, old: &Path, requested: &str) -> Result<(), String> {
+    let new = renamed(old, requested)?;
+    if new == old {
+        return Ok(());
+    }
+    crate::full::rename_picture(&history.join("full"), old, &new)?;
+    crate::history::rename_in(history, old, &new);
+    Ok(())
+}
+
+/// Where a capture goes when it is renamed. It always keeps its extension:
+/// the contents stay the same, and pictures are read back by it.
+fn renamed(old: &Path, requested: &str) -> Result<PathBuf, String> {
+    let name = requested.trim();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err("Choose a valid filename".into());
+    }
+    let mut filename = std::ffi::OsString::from(name);
+    if let Some(ext) = old.extension() {
+        // Any other dot is part of the name, as in "v1.2".
+        let typed = Path::new(name).extension();
+        if !typed.is_some_and(|t| t.eq_ignore_ascii_case(ext)) {
+            filename.push(".");
+            filename.push(ext);
+        }
+    }
+    let parent = old.parent().ok_or("The capture has no folder")?;
+    Ok(parent.join(filename))
+}
+
 /// "Today 14:35", "Yesterday 09:12", "14 Nov 14:35" or "14 Nov 2025".
 pub fn when(time: i64) -> String {
     use chrono::TimeZone;
@@ -285,6 +321,46 @@ mod tests {
         })
         .unwrap();
         assert_eq!((t.w, t.h), (2, 4));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_capture_keeps_its_extension() {
+        let to = |old: &str, name: &str| renamed(&Path::new("pics").join(old), name);
+        let is = |name: &str| Ok(Path::new("pics").join(name));
+        assert_eq!(to("a.png", "v1.2"), is("v1.2.png"));
+        assert_eq!(to("a.png", " Login "), is("Login.png"));
+        assert_eq!(to("a.png", "b.png"), is("b.png"));
+        assert_eq!(to("a.png", "b.PNG"), is("b.PNG"));
+        // Still a PNG inside, so it could not be opened as a JPEG.
+        assert_eq!(to("a.png", "b.jpg"), is("b.jpg.png"));
+        assert_eq!(to("a.mp4", "take 2.1"), is("take 2.1.mp4"));
+        assert_eq!(to("a", "b"), is("b"));
+        for bad in ["", "  ", ".", "..", "x/y", "x\\y"] {
+            assert!(to("a.png", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_capture_stays_remembered() {
+        let dir = std::env::temp_dir().join(format!("krab-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let img = Image {
+            w: 5,
+            h: 5,
+            rgba: vec![200; 100],
+        };
+        let old = crate::history::add_in(&dir, &img, None).unwrap();
+        rename_in(&dir, &old, "v1.2").unwrap();
+        let list = crate::history::list_in(&dir);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, dir.join("v1.2.png"));
+        assert_eq!(crate::history::load(&list[0].path).unwrap().w, 5);
+
+        // Never over another capture.
+        let other = crate::history::add_in(&dir, &img, None).unwrap();
+        assert!(rename_in(&dir, &other, "v1.2").is_err());
+        assert!(other.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -135,8 +135,16 @@ pub fn index(root: &Path) -> HashMap<PathBuf, PathBuf> {
         .collect()
 }
 
-/// Update the picture path stored in a full-capture index after a rename.
-pub fn rename_picture(root: &Path, old: &Path, new: &Path) {
+/// Rename a picture and point its full capture at the new name.
+///
+/// Both under the lock: a cleanup in between would see a capture whose
+/// picture is gone, and delete it.
+pub fn rename_picture(root: &Path, old: &Path, new: &Path) -> Result<(), String> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if new.exists() {
+        return Err("A capture with that name already exists".into());
+    }
+    std::fs::rename(old, new).map_err(|e| format!("{}: {e}", old.display()))?;
     for dir in folders(root) {
         let Some(mut index) = read(&dir) else { continue };
         if index.picture != old {
@@ -147,6 +155,7 @@ pub fn rename_picture(root: &Path, old: &Path, new: &Path) {
             let _ = std::fs::write(dir.join(INDEX), bytes);
         }
     }
+    Ok(())
 }
 
 fn size_of(dir: &Path) -> u64 {
@@ -602,6 +611,33 @@ mod tests {
         assert!(size(&root) > 0);
         clear(&root);
         assert_eq!(size(&root), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cleanup_during_a_rename_keeps_the_capture() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = temp("rename");
+        let root = dir.join("full");
+        let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+        std::fs::write(&a, "x").unwrap();
+        let saved = save(&root, &a, pending(0.0), u64::MAX).unwrap();
+        let done = AtomicBool::new(false);
+        let kept = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    clean(&root, u64::MAX);
+                }
+            });
+            let kept = (0..200).all(|i| {
+                let (old, new) = if i % 2 == 0 { (&a, &b) } else { (&b, &a) };
+                rename_picture(&root, old, new).is_ok() && saved.exists()
+            });
+            done.store(true, Ordering::Relaxed);
+            kept
+        });
+        assert!(kept);
+        assert_eq!(index(&root)[&a], saved);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

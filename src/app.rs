@@ -51,6 +51,8 @@ pub enum UserEvent {
     HistoryChanged,
     /// A full capture was written (see `full`).
     FullSaved,
+    /// A capture was renamed, or why it was not.
+    Renamed(Result<(), String>),
     /// What the captures page lists, and the bytes full captures take up.
     Captures(Vec<crate::gallery::Item>, u64),
     /// A preview for the captures page.
@@ -480,38 +482,6 @@ fn copy_part(image: &Path, crop: Option<RectI>) -> Result<(), String> {
         h: img.height(),
         rgba: img.into_raw(),
     })
-}
-
-fn rename_capture(old: &Path, requested: &str) -> Result<(), String> {
-    let name = requested.trim();
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.chars().any(|c| c == '/' || c == '\\')
-    {
-        return Err("Choose a valid filename".into());
-    }
-    let mut filename = std::ffi::OsString::from(name);
-    if Path::new(name).extension().is_none() {
-        if let Some(ext) = old.extension() {
-            filename.push(".");
-            filename.push(ext);
-        }
-    }
-    let Some(parent) = old.parent() else {
-        return Err("The capture has no folder".into());
-    };
-    let new = parent.join(filename);
-    if new == old {
-        return Ok(());
-    }
-    if new.exists() {
-        return Err("A capture with that name already exists".into());
-    }
-    std::fs::rename(old, &new).map_err(|e| format!("{}: {e}", old.display()))?;
-    crate::history::rename(old, &new);
-    crate::full::rename_picture(&crate::full::root(), old, &new);
-    Ok(())
 }
 
 fn match_monitor(monitors: &[MonitorHandle], shot: &Shot, index: usize) -> Option<MonitorHandle> {
@@ -3676,18 +3646,13 @@ impl App {
                 }
             }
             Action::RenameCapture(old, requested) => {
-                let result = rename_capture(&old, &requested);
-                let success = result.is_ok();
-                if let Some(sw) = &mut self.settings {
-                    sw.ui.notice(match result {
-                        Ok(()) => "Capture renamed".into(),
-                        Err(e) => format!("Could not rename: {e}"),
-                    });
-                    sw.window.request_redraw();
-                }
-                if success {
-                    self.refresh_captures();
-                }
+                // May have to wait for a full capture that is being written.
+                self.busy += 1;
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let result = crate::gallery::rename(&old, &requested);
+                    let _ = proxy.send_event(UserEvent::Renamed(result));
+                });
             }
             Action::ShowParts(dir) => {
                 if let Some(sw) = &mut self.settings {
@@ -4015,6 +3980,20 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::FullSaved => {
                 self.busy = self.busy.saturating_sub(1);
                 self.refresh_captures();
+            }
+            UserEvent::Renamed(result) => {
+                self.busy = self.busy.saturating_sub(1);
+                let success = result.is_ok();
+                if let Some(sw) = &mut self.settings {
+                    sw.ui.notice(match result {
+                        Ok(()) => "Capture renamed".into(),
+                        Err(e) => format!("Could not rename: {e}"),
+                    });
+                    sw.window.request_redraw();
+                }
+                if success {
+                    self.refresh_captures();
+                }
             }
             UserEvent::Captures(items, bytes) => {
                 if let Some(sw) = &mut self.settings {
