@@ -620,7 +620,8 @@ impl Overlay {
             let inset = self.rect_to_screen(r.to_f()).inflate(-s);
             c.stroke_rrect(inset, 0.0, 2.0 * s, theme::ACCENT);
         }
-        if let Some(r) = sel_rect.or(dragging_rect).filter(|r| !r.is_empty()) {
+        let framed = sel_rect.or(dragging_rect).filter(|_| !self.quick);
+        if let Some(r) = framed.filter(|r| !r.is_empty()) {
             let rf = self.rect_to_screen(r.to_f());
             match mask {
                 Some(m) => self.draw_lasso(c, &m.poly, true),

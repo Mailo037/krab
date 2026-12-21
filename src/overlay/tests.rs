@@ -3102,3 +3102,164 @@ fn lifetime_can_be_typed_scrolled_and_toggled_in_the_overlay() {
     right_click(&mut o, slot.center());
     assert_eq!(o.shared().lifetime, Some(30));
 }
+
+// ---- fill, quick sketches and saving a drawing ------------------------------
+
+fn sketch() -> Overlay {
+    let mut o = Overlay::sketch(W, H, 1.0, theme::PALETTE[0]);
+    o.set_drawing(true);
+    o
+}
+
+#[test]
+fn fill_colours_the_inside_of_a_drawn_shape_below_its_outline() {
+    let mut o = sketch();
+    o.key(Key::Char('r'));
+    drag(&mut o, (200.0, 200.0), (400.0, 350.0));
+    o.key(Key::Char('d'));
+    assert_eq!(o.tool(), Tool::Fill);
+    o.activate(Btn::Color(4));
+    let blue = theme::PALETTE[4].to_u32();
+    click(&mut o, (300.0, 280.0));
+    assert_eq!(o.annotation_count(), 2);
+    assert!(matches!(o.annotations[0].shape, Shape::Area(_)), "below");
+    let buf = render_live(&mut o);
+    let at = |x: u32, y: u32| buf[(y * W + x) as usize];
+    assert_eq!(at(300, 280), blue);
+    assert_eq!(at(200, 280), theme::PALETTE[0].to_u32(), "outline on top");
+    assert_eq!(at(150, 280), 0x0100_0000, "outside is untouched");
+    // No gap between the colour and the outline.
+    for x in 200..300 {
+        assert_eq!(at(x, 280) >> 24, 0xFF, "gap at {x}");
+    }
+
+    // Another colour on top, undone again; the filled area can be picked.
+    o.activate(Btn::Color(0));
+    click(&mut o, (300.0, 280.0));
+    assert_eq!(o.annotation_count(), 3);
+    o.undo();
+    assert_eq!(o.annotation_count(), 2);
+    o.key(Key::Char('v'));
+    click(&mut o, (300.0, 280.0));
+    assert_eq!(o.picked, Some(0));
+}
+
+#[test]
+fn fill_never_covers_the_whole_live_screen() {
+    let mut o = sketch();
+    drag(&mut o, (200.0, 200.0), (400.0, 350.0));
+    o.key(Key::Char('d'));
+    click(&mut o, (600.0, 500.0));
+    assert_eq!(o.annotation_count(), 1);
+    assert!(o.flash.is_some(), "it says why");
+}
+
+#[test]
+fn fill_on_a_snip_stops_where_the_picture_changes() {
+    let mut o = overlay(Mode::Rect);
+    o.px.fill(0xFFFF_FFFF);
+    for y in 200..260 {
+        for x in 200..300 {
+            o.px[y * W as usize + x] = 0xFF20_4060;
+        }
+    }
+    drag(&mut o, (100.0, 100.0), (500.0, 400.0));
+    o.key(Key::Char('d'));
+    click(&mut o, (250.0, 230.0));
+    let img = o.compose().unwrap();
+    let c = theme::PALETTE[0];
+    let red = [c.r, c.g, c.b, 255];
+    assert_eq!(pixel(&img, 100, 100), red);
+    assert_eq!(pixel(&img, 199, 159), red);
+    assert_eq!(pixel(&img, 200, 159), [255; 4]);
+    assert_eq!(pixel(&img, 99, 100), [255; 4]);
+}
+
+#[test]
+fn a_quick_sketch_shows_only_the_drawing_and_ignores_the_held_keys() {
+    let mut o = Overlay::quick_sketch(W, H, 1.0, theme::PALETTE[0]);
+    o.set_drawing(true);
+    let buf = render_live(&mut o);
+    assert!(buf.iter().all(|p| *p == 0x0100_0000), "no toolbar, no frame");
+    // Alt and Shift are held: they must not straighten the stroke.
+    o.set_mods(Mods {
+        shift: true,
+        ctrl: false,
+        alt: true,
+    });
+    drag(&mut o, (200.0, 200.0), (400.0, 350.0));
+    let m = o.markup();
+    assert!(matches!(&m[0].shape, Shape::Stroke { pts, .. } if pts.len() > 2));
+    // Shapes are not picked: the next one can start on top of the last.
+    o.key(Key::Char('R'));
+    drag(&mut o, (500.0, 200.0), (700.0, 350.0));
+    drag(&mut o, (500.0, 200.0), (600.0, 300.0));
+    assert_eq!(o.markup().len(), 3);
+    o.key(Key::Char('t'));
+    assert_eq!(o.tool(), Tool::Rect, "nothing to type with");
+    o.key(Key::Escape);
+    assert!(matches!(o.take_outcome(), Some(Outcome::Cancel)));
+}
+
+#[test]
+fn a_sketch_is_saved_alone_or_with_the_screen() {
+    let mut o = sketch();
+    let ctrl = |shift| Mods {
+        shift,
+        ctrl: true,
+        alt: false,
+    };
+    o.set_mods(ctrl(false));
+    o.key(Key::Char('s'));
+    assert!(o.take_outcome().is_none(), "nothing drawn yet");
+    o.set_mods(Mods::default());
+    drag(&mut o, (200.0, 200.0), (400.0, 350.0));
+
+    o.set_mods(ctrl(false));
+    o.key(Key::Char('s'));
+    assert!(matches!(
+        o.take_outcome(),
+        Some(Outcome::WithScreen(Finish::SaveCopy))
+    ));
+    o.set_mods(ctrl(true));
+    o.key(Key::Char('S'));
+    let (kind, img) = finished(&mut o);
+    assert_eq!(kind, Finish::SaveDrawing);
+    assert!(img.w > 200 && img.w < 230 && img.h > 150 && img.h < 180);
+    assert_eq!(pixel(&img, img.w - 1, 0)[3], 0, "see-through");
+    let c = theme::PALETTE[0];
+    assert_eq!(
+        pixel(&img, img.w / 2, img.h / 2),
+        [c.r, c.g, c.b, 255],
+        "the stroke"
+    );
+    // It is still there to go on with.
+    assert_eq!(o.markup().len(), 1);
+    assert!(o.is_drawing());
+
+    // The same from the button.
+    o.set_mods(Mods::default());
+    let at = slot_center(o.bars().main.as_ref().unwrap(), Btn::Save);
+    click(&mut o, (at.x, at.y));
+    let (_, rows) = o.menu_layout().unwrap();
+    let row = rows[1].unwrap().center();
+    click(&mut o, (row.x, row.y));
+    assert_eq!(finished(&mut o).0, Finish::SaveDrawing);
+}
+
+#[test]
+fn a_snip_can_be_saved_as_the_drawing_alone() {
+    let mut o = overlay(Mode::Rect);
+    drag(&mut o, (100.0, 100.0), (600.0, 500.0));
+    o.key(Key::Char('r'));
+    drag(&mut o, (200.0, 200.0), (400.0, 350.0));
+    o.set_mods(Mods {
+        shift: true,
+        ctrl: true,
+        alt: false,
+    });
+    o.key(Key::Char('S'));
+    let (kind, img) = finished(&mut o);
+    assert_eq!(kind, Finish::SaveDrawing);
+    assert_eq!(pixel(&img, img.w / 2, img.h / 2)[3], 0, "no screenshot in it");
+}

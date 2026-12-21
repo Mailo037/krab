@@ -598,6 +598,7 @@ impl Settings {
         ];
         if crate::platform::DRAWS_ON_SCREEN {
             shortcuts[1].push(Row::Shortcut(Slot::Draw));
+            shortcuts[1].push(Row::Shortcut(Slot::QuickDraw));
             shortcuts[1].push(Row::Shortcut(Slot::ClearDrawings));
         }
         shortcuts[1].push(Row::Shortcut(Slot::Settings));
@@ -2033,6 +2034,7 @@ mod tests {
             [
                 Status::Active,
                 Status::Taken,
+                Status::Off,
                 Status::Off,
                 Status::Off,
                 Status::Off,

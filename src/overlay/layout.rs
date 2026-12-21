@@ -100,6 +100,7 @@ const PALETTE: &[Option<Btn>] = &[
     Some(Btn::Tool(Tool::Arrow)),
     Some(Btn::Tool(Tool::Rect)),
     Some(Btn::Tool(Tool::Ellipse)),
+    Some(Btn::Tool(Tool::Fill)),
     Some(Btn::Tool(Tool::Text)),
     None,
     Some(Btn::Tool(Tool::Callout)),
@@ -184,6 +185,18 @@ const LIVE_BAR: &[Option<Btn>] = &[
     Some(Btn::Done),
 ];
 
+/// Drawing on the live screen, without a recording.
+const SKETCH_BAR: &[Option<Btn>] = &[
+    Some(Btn::Tools),
+    None,
+    Some(Btn::Undo),
+    Some(Btn::Redo),
+    Some(Btn::Clear),
+    None,
+    Some(Btn::Save),
+    Some(Btn::Done),
+];
+
 /// The markup tools that need no picture underneath (for live markup).
 const LIVE_PALETTE: &[Option<Btn>] = &[
     Some(Btn::Tool(Tool::Select)),
@@ -193,6 +206,7 @@ const LIVE_PALETTE: &[Option<Btn>] = &[
     Some(Btn::Tool(Tool::Arrow)),
     Some(Btn::Tool(Tool::Rect)),
     Some(Btn::Tool(Tool::Ellipse)),
+    Some(Btn::Tool(Tool::Fill)),
     Some(Btn::Tool(Tool::Text)),
     None,
     Some(Btn::Tool(Tool::Callout)),
@@ -224,6 +238,7 @@ impl Overlay {
                 Tool::Arrow => Icon::Arrow,
                 Tool::Rect => Icon::Rect,
                 Tool::Ellipse => Icon::Ellipse,
+                Tool::Fill => Icon::Bucket,
                 Tool::Text => Icon::Text,
                 Tool::Callout => Icon::Callout,
                 Tool::Step => Icon::Step,
@@ -248,6 +263,7 @@ impl Overlay {
             Btn::Record => Icon::Dot,
             Btn::Done => Icon::Check,
             Btn::Clear => Icon::Trash,
+            Btn::Save => Icon::Save,
             // The tools button shows the tool in use.
             Btn::Tools => return self.btn_icon(Btn::Tool(self.tool)),
             Btn::More => Icon::More,
@@ -306,6 +322,7 @@ impl Overlay {
                 Tool::Arrow => "Arrow   A",
                 Tool::Rect => "Rectangle   R",
                 Tool::Ellipse => "Ellipse   E",
+                Tool::Fill => "Fill   D",
                 Tool::Text => "Text   T",
                 Tool::Callout => "Callout   K",
                 Tool::Step => "Step number   N",
@@ -336,6 +353,7 @@ impl Overlay {
             Btn::Done if self.sketch => "Remove the drawing and close   Esc".into(),
             Btn::Done => "Stop drawing, keep the markup   Esc".into(),
             Btn::Clear => "Remove all markup".into(),
+            Btn::Save => "Save or copy the drawing".into(),
             Btn::Tools => "Markup tools".into(),
             Btn::More => "Save, pin, text and more".into(),
             Btn::Color(i) => theme::PALETTE[i as usize].to_hex_string(),
@@ -435,7 +453,7 @@ impl Overlay {
         let (sw, sh) = (self.w as f32, self.h as f32);
         let btn_h = theme::BTN * s;
 
-        if self.live_idle {
+        if self.live_idle || self.quick {
             return Bars::default();
         }
         let Some(sel) = &self.sel else {
@@ -456,6 +474,7 @@ impl Overlay {
         }
         let record = self.ui.kind == Kind::Record;
         let items = match (record, self.live) {
+            (_, true) if self.sketch => SKETCH_BAR,
             (_, true) => LIVE_BAR,
             (true, _) if self.opts.record_format == crate::record::Format::Gif => RECORD_BAR_GIF,
             (true, _) => RECORD_BAR_MP4,

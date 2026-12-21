@@ -21,6 +21,8 @@ pub struct Config {
     pub hotkey_text: String,
     /// Global hotkey that starts and stops drawing on the live screen.
     pub hotkey_draw: String,
+    /// Held down, it draws on the live screen; let go, the drawing is gone.
+    pub hotkey_quick_draw: String,
     /// Global hotkey that takes every drawing off the live screen.
     pub hotkey_clear_drawings: String,
     /// Global hotkey that opens the settings window.
@@ -121,6 +123,7 @@ impl Default for Config {
             hotkey_record: default_hotkey_record().into(),
             hotkey_text: default_hotkey_text().into(),
             hotkey_draw: default_hotkey_draw().into(),
+            hotkey_quick_draw: default_hotkey_quick_draw().into(),
             hotkey_clear_drawings: default_hotkey_clear_drawings().into(),
             hotkey_settings: default_hotkey_settings().into(),
             run_in_background: true,
@@ -215,6 +218,15 @@ fn default_hotkey_text() -> &'static str {
 fn default_hotkey_draw() -> &'static str {
     if crate::platform::DRAWS_ON_SCREEN {
         "Alt+Shift+D"
+    } else {
+        ""
+    }
+}
+
+/// Only where drawing works, like [`default_hotkey_draw`].
+fn default_hotkey_quick_draw() -> &'static str {
+    if crate::platform::DRAWS_ON_SCREEN {
+        "Alt+Shift+Q"
     } else {
         ""
     }

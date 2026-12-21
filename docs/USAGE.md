@@ -19,10 +19,11 @@ To change the shortcuts and everything else, see [Configuration](CONFIGURATION.m
 |---|---|
 | `Enter`, `Ctrl+C` or double click | copy and close |
 | `Ctrl+S` | save as... |
+| `Ctrl+Shift+S` | save only the drawing, without the screenshot (PNG, see-through) |
 | `Ctrl+Z` / `Ctrl+Y` | undo / redo (markup, moving and resizing) |
 | `Ctrl+A` | select the whole screen |
 | `V` `P` `H` `L` `A` `R` `E` `T` `B` `X` `I` | move, pen, highlighter, line, arrow, rectangle, ellipse, text, pixelate, eraser, colour picker |
-| `K` `N` `M` `G` `U` | callout, step number, measure, blur, magnifier |
+| `K` `N` `M` `G` `U` `D` | callout, step number, measure, blur, magnifier, fill |
 | `F` | background frame on / off |
 | `Ctrl+T` | pin to the screen |
 | `Ctrl+U` | upload and copy the link |
@@ -40,10 +41,22 @@ To change the shortcuts and everything else, see [Configuration](CONFIGURATION.m
 | `Alt+Shift+D` | start drawing on the screen the pointer is on |
 | `Alt+Shift+D` again | keep the drawing and use the screen as usual; once more to go on drawing |
 | `Esc` or *Done* | remove the drawing and close |
+| hold `Alt+Shift+Q` | quick draw: draw with the mouse while you hold the keys; let go and the drawing is gone |
+| `Ctrl+S` | save the drawing with the screen behind it |
+| `Ctrl+Shift+S` | save only the drawing (PNG, see-through) |
+| `Ctrl+C` / `Ctrl+Shift+C` | copy it with the screen / only the drawing |
 | `Alt+Shift+C` | remove every drawing, also one you kept (also in the tray menu) |
 
 Nothing freezes, and others see the drawing when you share your screen. The tools and their keys are the same as
 above, except those that need a still picture: pixelate, blur, magnifier and colour picker.
+
+Saved pictures go to your screenshots folder. The save button in the toolbar offers the same choices.
+
+Quick draw starts with the pen. While you hold the keys, press `H` `L` `A` `R` `E` `D` or `P` for the highlighter,
+line, arrow, rectangle, ellipse, fill or pen; the mouse wheel changes the size.
+
+Take a snip while you are drawing and the drawing is in the picture, then leaves the screen. Cancel the snip and
+you go on drawing. A drawing you kept with `Alt+Shift+D` stays until you remove it.
 
 | Pinned snip | |
 |---|---|
@@ -55,6 +68,9 @@ above, except those that need a still picture: pixelate, blur, magnifier and col
 On macOS use `Cmd` instead of `Ctrl`.
 
 ## Good to know
+
+**Fill** (`D`) works like a paint bucket: click inside a shape and it gets the current colour. On a snip it also
+fills areas of one colour in the picture itself. On the live screen the shape has to be closed.
 
 **Translation** sends the text found in the selected area to a public translation service (Mozhi/Yandex, with Google Translate and MyMemory as fallbacks). Nothing is sent until you choose
 *Translate*.

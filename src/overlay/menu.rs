@@ -10,6 +10,12 @@ use std::time::Instant;
 pub enum Item {
     Copy,
     SaveAs,
+    /// The markup without what is under it.
+    SaveDrawing,
+    CopyDrawing,
+    /// A sketch together with the screen under it.
+    SaveWithScreen,
+    CopyWithScreen,
     ExtractText,
     TranslateText,
     TranslateLanguage,
@@ -251,9 +257,11 @@ impl Overlay {
         }
         match (has_sel, self.ui.kind) {
             (true, Kind::Snip) => {
+                items.extend([Some(Item::Copy), Some(Item::SaveAs)]);
+                if !self.annotations.is_empty() {
+                    items.push(Some(Item::SaveDrawing));
+                }
                 items.extend([
-                    Some(Item::Copy),
-                    Some(Item::SaveAs),
                     Some(Item::Pin),
                     Some(Item::ExtractText),
                     Some(Item::TranslateText),
@@ -307,22 +315,36 @@ impl Overlay {
     /// The menu behind the "more" button, opened just off `anchor`.
     pub(super) fn open_more_menu(&mut self, anchor: RectF) {
         self.commit_text();
-        self.show_menu(Self::button_menu(
-            anchor,
-            vec![
-                Some(Item::SaveAs),
-                Some(Item::Pin),
-                Some(Item::OpenExternal),
-                None,
-                Some(Item::ExtractText),
-                Some(Item::TranslateText),
-                Some(Item::TranslateLanguage),
-                Some(Item::GoogleLens),
-                Some(Item::Upload),
-                Some(Item::Redact),
-                Some(Item::Frame),
-            ],
-        ));
+        let mut items = vec![Some(Item::SaveAs)];
+        if !self.annotations.is_empty() {
+            items.push(Some(Item::SaveDrawing));
+        }
+        items.extend([
+            Some(Item::Pin),
+            Some(Item::OpenExternal),
+            None,
+            Some(Item::ExtractText),
+            Some(Item::TranslateText),
+            Some(Item::TranslateLanguage),
+            Some(Item::GoogleLens),
+            Some(Item::Upload),
+            Some(Item::Redact),
+            Some(Item::Frame),
+        ]);
+        self.show_menu(Self::button_menu(anchor, items));
+    }
+
+    /// How to keep a drawing on the live screen, opened off `anchor`.
+    pub(super) fn open_save_menu(&mut self, anchor: RectF) {
+        self.commit_text();
+        let items = vec![
+            Some(Item::SaveWithScreen),
+            Some(Item::SaveDrawing),
+            None,
+            Some(Item::CopyWithScreen),
+            Some(Item::CopyDrawing),
+        ];
+        self.show_menu(Self::button_menu(anchor, items));
     }
 
     /// The waits to choose from, opened off the delay button at `anchor`.
@@ -431,6 +453,10 @@ impl Overlay {
         match item {
             Item::Copy => "Copy".into(),
             Item::SaveAs => "Save as...".into(),
+            Item::SaveDrawing => "Save only the drawing".into(),
+            Item::CopyDrawing => "Copy only the drawing".into(),
+            Item::SaveWithScreen => "Save with the background".into(),
+            Item::CopyWithScreen => "Copy with the background".into(),
             Item::ExtractText => "Copy text / QR code".into(),
             Item::TranslateText => {
                 let name = crate::ocr::language_name(&self.opts.translate_language);
@@ -493,8 +519,9 @@ impl Overlay {
     fn icon(item: Item) -> Icon {
         match item {
             Item::Delay(_) | Item::Lifetime(_) | Item::RecordAudio(_) => Icon::Check,
-            Item::Copy => Icon::Copy,
-            Item::SaveAs => Icon::Save,
+            Item::Copy | Item::CopyWithScreen => Icon::Copy,
+            Item::SaveAs | Item::SaveWithScreen => Icon::Save,
+            Item::SaveDrawing | Item::CopyDrawing => Icon::Pen,
             Item::ExtractText => Icon::TextScan,
             Item::TranslateText => Icon::TextScan,
             Item::TranslateLanguage => Icon::TextScan,
@@ -541,7 +568,12 @@ impl Overlay {
             Item::ZoomReset if mac => &["Cmd", "0"],
             Item::ZoomReset => &["Ctrl", "0"],
             Item::Copy | Item::StartRecording => &["Enter"],
-            Item::SaveAs => {
+            Item::SaveDrawing if mac => &["Cmd", "Shift", "S"],
+            Item::SaveDrawing => &["Ctrl", "Shift", "S"],
+            // Only where the live screen can be drawn on: Windows.
+            Item::CopyDrawing => &["Ctrl", "Shift", "C"],
+            Item::CopyWithScreen => &["Ctrl", "C"],
+            Item::SaveAs | Item::SaveWithScreen => {
                 if ctrl == "Cmd" {
                     &["Cmd", "S"]
                 } else {
@@ -663,6 +695,10 @@ impl Overlay {
         match item {
             Item::Copy => self.finish(Finish::Copy),
             Item::SaveAs => self.finish(Finish::SaveAs),
+            Item::SaveDrawing => self.finish_drawing(Finish::SaveDrawing, false),
+            Item::CopyDrawing => self.finish_drawing(Finish::Copy, false),
+            Item::SaveWithScreen => self.finish_drawing(Finish::SaveCopy, true),
+            Item::CopyWithScreen => self.finish_drawing(Finish::Copy, true),
             Item::ExtractText => self.finish(Finish::ExtractText),
             Item::TranslateText => self.translate(self.opts.translate_language.clone()),
             Item::TranslateLanguage => {

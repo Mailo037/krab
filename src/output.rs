@@ -173,6 +173,14 @@ pub fn auto_save(img: &Image, cfg: &Config) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Save a drawing without a background. Always as PNG, whatever the settings
+/// say: other formats would put it on white.
+pub fn save_drawing(img: &Image, cfg: &Config) -> Result<PathBuf, String> {
+    let path = unique_path(&cfg.save_dir(), "Krab", "png");
+    img.save(&path, cfg.jpeg_quality)?;
+    Ok(path)
+}
+
 /// Ask where to save. `None` if the dialog was cancelled.
 pub fn save_as(img: &Image, cfg: &Config) -> Result<Option<PathBuf>, String> {
     let dir = cfg.save_dir();

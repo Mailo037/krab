@@ -103,9 +103,11 @@ pub enum Icon {
     SoundOff,
     Mic,
     Hourglass,
+    /// A tilted paint bucket with a drop.
+    Bucket,
 }
 
-const COUNT: usize = Icon::Hourglass as usize + 1;
+const COUNT: usize = Icon::Bucket as usize + 1;
 
 /// (stroked geometry, filled geometry)
 pub fn source(icon: Icon) -> (&'static str, &'static str) {
@@ -301,6 +303,11 @@ pub fn source(icon: Icon) -> (&'static str, &'static str) {
              M8 4 L8 6.8 C8 9.2 12 10.6 12 12 C12 13.4 8 14.8 8 17.2 L8 20 \
              M16 4 L16 6.8 C16 9.2 12 10.6 12 12 C12 13.4 16 14.8 16 17.2 L16 20",
             "",
+        ),
+        Icon::Bucket => (
+            "G 2.4 10.5 5.5 17.5 12.5 10.5 19.5 3.5 12.5 M4.5 12.5 L16.5 12.5 M7.5 3.5 L10.5 6.5",
+            "M19.5 14.6 C20.6 16.2 21.3 17.2 21.3 18.2 C21.3 19.3 20.5 20 19.5 20 \
+             C18.5 20 17.7 19.3 17.7 18.2 C17.7 17.2 18.4 16.2 19.5 14.6 Z",
         ),
     }
 }
@@ -515,6 +522,7 @@ pub const ALL: [Icon; COUNT] = [
     Icon::SoundOff,
     Icon::Mic,
     Icon::Hourglass,
+    Icon::Bucket,
 ];
 
 /// Draw `icon` centered on `center`, fitted to a `size` x `size` box.

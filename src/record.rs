@@ -138,7 +138,7 @@ impl LiveMarkup {
 
     /// Paint the markup onto a `w` x `h` frame whose top-left corner is at
     /// `origin` on the monitor.
-    fn draw(&self, frame: &mut [u32], w: u32, h: u32, origin: (i32, i32)) {
+    pub(crate) fn draw(&self, frame: &mut [u32], w: u32, h: u32, origin: (i32, i32)) {
         let list = self.list.lock().unwrap();
         if list.is_empty() || frame.len() != (w * h) as usize {
             return;

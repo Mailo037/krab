@@ -2,7 +2,7 @@
 
 use crate::geom::{dist_to_segment, Pt, RectF};
 use crate::gfx::{text, Canvas, Color};
-use tiny_skia::{BlendMode, LineCap, LineJoin, Path, PathBuilder, Rect, Stroke, Transform};
+use tiny_skia::{BlendMode, FillRule, LineCap, LineJoin, Path, PathBuilder, Rect, Stroke, Transform};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
@@ -13,6 +13,8 @@ pub enum Tool {
     Arrow,
     Rect,
     Ellipse,
+    /// Colours the area around a click, like a paint bucket.
+    Fill,
     Text,
     /// A speech bubble pointing at something.
     Callout,
@@ -39,6 +41,7 @@ impl Tool {
                 | Tool::Arrow
                 | Tool::Rect
                 | Tool::Ellipse
+                | Tool::Fill
                 | Tool::Text
                 | Tool::Callout
                 | Tool::Step
@@ -90,6 +93,8 @@ pub enum Shape {
     },
     /// A solid box (used to redact).
     Fill(RectF),
+    /// What the fill tool coloured: closed loops, a loop in a loop is a hole.
+    Area(Vec<Vec<Pt>>),
     /// A lens filling the ellipse in `r` that shows what lies under its
     /// middle `zoom` times bigger.
     Magnify {
@@ -222,6 +227,7 @@ impl Annotation {
         let rect = |r: &mut RectF| *r = RectF::new(r.x * k + dx, r.y * k + dy, r.w * k, r.h * k);
         match &mut a.shape {
             Shape::Stroke { pts, .. } => pts.iter_mut().for_each(pt),
+            Shape::Area(loops) => loops.iter_mut().flatten().for_each(pt),
             Shape::Line { a, b, .. } => {
                 pt(a);
                 pt(b);
@@ -386,6 +392,21 @@ impl Annotation {
                 );
             }
             Shape::Fill(r) => c.fill_rect(*r, self.color),
+            Shape::Area(loops) => {
+                let mut pb = PathBuilder::new();
+                for l in loops {
+                    for (i, p) in l.iter().enumerate() {
+                        match i {
+                            0 => pb.move_to(p.x, p.y),
+                            _ => pb.line_to(p.x, p.y),
+                        }
+                    }
+                    pb.close();
+                }
+                if let Some(p) = pb.finish() {
+                    c.fill_path_ex(&p, self.color, FillRule::EvenOdd, Transform::identity());
+                }
+            }
             Shape::Magnify { r, zoom } => {
                 c.magnify(src.px, src.w, src.h, *r, *zoom);
                 if let Some(rect) = Rect::from_xywh(r.x, r.y, r.w.max(0.1), r.h.max(0.1)) {
@@ -493,6 +514,7 @@ impl Annotation {
             Shape::Line { a, b, .. } => RectF::from_points(*a, *b).inflate(self.width * 2.0),
             Shape::Rect(r) | Shape::Ellipse(r) => r.inflate(self.width / 2.0),
             Shape::Pixelate(r) | Shape::Blur(r) | Shape::Fill(r) => *r,
+            Shape::Area(loops) => bounds_of(loops.iter().flatten()),
             Shape::Magnify { r, .. } => r.inflate(self.width / 2.0 + 2.0),
             Shape::Step { at, r, .. } => {
                 RectF::new(at.x - r, at.y - r, 2.0 * r, 2.0 * r).inflate(1.0)
@@ -538,6 +560,7 @@ impl Annotation {
                 pos, text, size, ..
             } => callout_box(*pos, text, *size),
             Shape::Magnify { r, .. } => *r,
+            Shape::Area(loops) => bounds_of(loops.iter().flatten()),
         }
     }
 
@@ -590,6 +613,10 @@ impl Annotation {
     pub fn translate(&mut self, dx: f32, dy: f32) {
         match &mut self.shape {
             Shape::Stroke { pts, .. } => pts.iter_mut().for_each(|p| shift(p, dx, dy)),
+            Shape::Area(loops) => loops
+                .iter_mut()
+                .flatten()
+                .for_each(|p| shift(p, dx, dy)),
             Shape::Line { a, b, .. } | Shape::Measure { a, b, .. } => {
                 shift(a, dx, dy);
                 shift(b, dx, dy);
@@ -645,6 +672,7 @@ impl Annotation {
         let map = |q: Pt| Pt::new(to.x + (q.x - from.x) * sx, to.y + (q.y - from.y) * sy);
         match &mut self.shape {
             Shape::Stroke { pts, .. } => pts.iter_mut().for_each(|q| *q = map(*q)),
+            Shape::Area(loops) => loops.iter_mut().flatten().for_each(|q| *q = map(*q)),
             Shape::Line { a, b, .. } | Shape::Measure { a, b, .. } => {
                 *a = map(*a);
                 *b = map(*b);
@@ -708,6 +736,19 @@ impl Annotation {
             | Shape::Blur(_)
             | Shape::Fill(_)
             | Shape::Magnify { .. } => self.bounds().inflate(tol).contains(p),
+            Shape::Area(loops) => {
+                // Inside when a line to the left crosses an odd number of edges.
+                let crossed = |l: &Vec<Pt>| {
+                    (0..l.len())
+                        .filter(|&i| {
+                            let (a, b) = (l[i], l[(i + 1) % l.len()]);
+                            (a.y > p.y) != (b.y > p.y)
+                                && p.x > a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y)
+                        })
+                        .count()
+                };
+                loops.iter().map(crossed).sum::<usize>() % 2 == 1
+            }
             Shape::Step { at, r, .. } => at.dist(p) <= r + tol,
             Shape::Callout {
                 tip,
@@ -724,6 +765,13 @@ impl Annotation {
             }
         }
     }
+}
+
+/// The smallest box around `pts`.
+fn bounds_of<'a>(pts: impl Iterator<Item = &'a Pt>) -> RectF {
+    pts.map(|p| RectF::new(p.x, p.y, 0.0, 0.0))
+        .reduce(|a, b| a.union(&b))
+        .unwrap_or_default()
 }
 
 /// Width and height of a (possibly multi-line) text block.

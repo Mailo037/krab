@@ -23,6 +23,7 @@ hotkey_active = "Alt+PrintScreen" # snip the active window
 hotkey_record = "Alt+Shift+V"     # start / stop a screen recording
 hotkey_text = "Alt+Shift+T"       # copy the text in an area
 hotkey_draw = "Alt+Shift+D"       # draw on the live screen (Windows)
+hotkey_quick_draw = "Alt+Shift+Q"  # hold to draw, let go and the drawing is gone (Windows)
 hotkey_clear_drawings = "Alt+Shift+C" # remove the drawings from the screen (Windows)
 run_in_background = true       # stay in the tray after the first snip
 default_mode = "rect"          # rect | freeform | window | full

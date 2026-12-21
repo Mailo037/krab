@@ -37,6 +37,10 @@ pub enum UserEvent {
     Message(Message),
     /// A global shortcut was pressed (its id).
     Hotkey(u32),
+    /// Its key was let go.
+    HotkeyReleased(u32),
+    /// A drawing with the screen under it, and what to do with it.
+    SketchShot(Result<Image, String>, Finish),
     Menu(String),
     TrayClick,
     RecordingDone(Result<PathBuf, String>),
@@ -236,6 +240,18 @@ struct LayerWin {
     presented: bool,
     /// The window that had the keyboard before drawing started.
     return_focus: u64,
+    /// A snip interrupted the drawing: finished, it takes the drawing with
+    /// it, cancelled, the drawing goes on.
+    snipped: bool,
+}
+
+/// One of the transparent windows that are drawn on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerId {
+    Recording,
+    /// Index into [`App::sketches`].
+    Sketch(usize),
+    Quick,
 }
 
 /// How a status window gets its pixels onto the screen.
@@ -287,6 +303,8 @@ pub struct App {
     layer: Option<LayerWin>,
     /// Drawings on the live screen, one per monitor at most.
     sketches: Vec<LayerWin>,
+    /// The drawing that lasts as long as its shortcut is held.
+    quick: Option<LayerWin>,
     /// Background jobs (text extraction) still running.
     busy: usize,
     /// A finished snip waiting to be copied / saved.
@@ -365,6 +383,7 @@ pub fn run(cfg: Config, launch: Launch) -> Result<(), String> {
         recorder: None,
         layer: None,
         sketches: Vec::new(),
+        quick: None,
         busy: 0,
         pending: None,
         pending_lifetime: None,
@@ -911,7 +930,7 @@ impl App {
             self.begin_delay(el, secs, Request { delay: 0, ..req });
             return;
         }
-        if self.rest_sketches() {
+        if self.rest_sketches(true) {
             // The drawing belongs in the picture, its toolbar does not: give
             // the screen a moment to show it without.
             self.settle = Some((Instant::now() + Duration::from_millis(80), req));
@@ -1174,7 +1193,8 @@ impl App {
         self.huds.retain(|h| !matches!(h.hud, Hud::Toast { .. }));
         if !start.as_ref().is_some_and(|s| s.floating) {
             // Nor drawings: they are in the picture already.
-            self.rest_sketches();
+            self.rest_sketches(false);
+            self.close_quick();
             self.cloak_sketches(true);
         }
 
@@ -1286,6 +1306,8 @@ impl App {
             });
         }
         if wins.is_empty() {
+            self.cloak_sketches(false);
+            self.resume_sketches();
             self.toast(
                 el,
                 "Krab could not open the overlay".into(),
@@ -1514,6 +1536,7 @@ impl App {
         match outcome {
             Outcome::CopyQr(text) => {
                 self.close_session();
+                self.resume_sketches();
                 match output::copy_text(&text) {
                     Ok(()) => self.toast(el, "QR code copied".into(), String::new(), None, None),
                     Err(e) => self.toast(
@@ -1528,8 +1551,11 @@ impl App {
             Outcome::CopyText(text) => {
                 let _ = output::copy_text(&text);
             }
+            // Only offered while drawing on the live screen.
+            Outcome::WithScreen(_) => {}
             Outcome::Cancel => {
                 self.close_session();
+                self.resume_sketches();
                 if self.quitting {
                     self.quit(el);
                 }
@@ -1590,13 +1616,19 @@ impl App {
                     .is_some_and(|l| l.delete_file.unwrap_or(self.cfg.lifetime_delete_file));
                 self.pending_lifetime = lifetime;
                 // Do not keep a permanent full-screen backup of an auto-deleting snip.
-                self.pending_full = if hides_temp {
+                // Nor one that opens as a snip for a picture of the drawing alone.
+                self.pending_full = if hides_temp || kind == Finish::SaveDrawing {
                     None
                 } else {
                     self.take_full(idx)
                 };
                 self.replace = self.session.as_mut().and_then(|s| s.origin.take());
+                if kind != Finish::ExtractText {
+                    // They are in the picture now.
+                    self.drop_snipped_sketches();
+                }
                 self.close_session();
+                self.resume_sketches();
                 // Delivered from `about_to_wait`: showing a native dialog (a
                 // nested message loop) from inside a window-event callback
                 // leaves the event loop unable to shut down afterwards.
@@ -1615,6 +1647,7 @@ impl App {
                     })
                     .unwrap_or((None, None, None));
                 self.close_session();
+                self.resume_sketches();
                 let req = Request {
                     mode: shared.map(|s| s.mode),
                     kind: shared.map(|s| s.kind).unwrap_or(Kind::Snip),
@@ -1655,6 +1688,9 @@ impl App {
                     return;
                 };
                 self.close_session();
+                for layer in &mut self.sketches {
+                    layer.snipped = false;
+                }
                 self.last_monitor = monitor;
                 self.recording_lifetime = lifetime;
                 self.start_recording(el, index, native, rect, markup);
@@ -1731,6 +1767,7 @@ impl App {
                 }
                 Ok(path)
             }
+            _ if kind == Finish::SaveDrawing => output::save_drawing(img, &self.cfg),
             _ => output::auto_save(img, &self.cfg),
         }
     }
@@ -1837,7 +1874,7 @@ impl App {
                 }
                 self.toast(el, title, detail, Some(&img), action);
             }
-            Finish::Save | Finish::SaveCopy => match self.write_edited(kind, &img) {
+            Finish::Save | Finish::SaveCopy | Finish::SaveDrawing => match self.write_edited(kind, &img) {
                 Ok(path) => {
                     self.remember(&img, Some(path.clone()));
                     let detail = match self.schedule_expiry(lifetime, Some(path.clone()), None) {
@@ -1857,6 +1894,8 @@ impl App {
                     self.quitting = false;
                     self.pending_lifetime = lifetime;
                     self.toast(el, "Could not save".into(), e, Some(&img), None);
+                    // A drawing that takes the mouse would cover the dialog.
+                    self.rest_sketches(false);
                     self.deliver(el, Finish::SaveAs, img);
                 }
             },
@@ -2172,7 +2211,7 @@ impl App {
             markup: None,
         };
         // Before the indicator, so the indicator stays on top of it.
-        self.layer = self.open_layer(el, native, Some(rect), markup.clone());
+        self.layer = self.open_layer(el, native, Some(rect), markup.clone(), false);
         let fixed = || {
             // No layer here: the markup drawn beforehand still shows.
             let scale = self
@@ -2210,13 +2249,14 @@ impl App {
 
     /// The transparent window for markup on the monitor at `native`: over a
     /// recording of `region`, or else on the live screen (`None` where the
-    /// platform cannot show one).
+    /// platform cannot show one). `quick`: without any toolbar.
     fn open_layer(
         &mut self,
         el: &ActiveEventLoop,
         native: RectI,
         region: Option<RectI>,
         markup: Vec<crate::annotate::Annotation>,
+        quick: bool,
     ) -> Option<LayerWin> {
         let (w, h) = (native.w.max(1) as u32, native.h.max(1) as u32);
         #[cfg_attr(not(windows), allow(unused_mut))]
@@ -2254,6 +2294,7 @@ impl App {
         let color = self.cfg.annotation_color();
         let mut overlay = match region {
             Some(region) => Overlay::live(w, h, scale, region, color),
+            None if quick => Overlay::quick_sketch(w, h, scale, color),
             None => Overlay::sketch(w, h, scale, color),
         };
         overlay.set_markup(markup.clone());
@@ -2268,6 +2309,7 @@ impl App {
             cursor: CursorKind::Default,
             presented: false,
             return_focus: 0,
+            snipped: false,
         };
         draw_layer(&mut layer);
         crate::platform::cloak(&layer.window, false);
@@ -2310,33 +2352,18 @@ impl App {
             || self.capturing
             || self.settle.is_some()
             || self.scrolling.is_some()
-            || self.rest_sketches()
+            || self.quick.is_some()
+            || self.rest_sketches(false)
         {
             return;
         }
         // Only one of the two takes the mouse.
         self.set_drawing(false);
-        let pointer = crate::platform::cursor_pos();
-        let area = |m: &MonitorHandle| {
-            let (p, s) = (m.position(), m.size());
-            RectI::new(p.x, p.y, s.width as i32, s.height as i32)
-        };
-        let Some(monitor) = el
-            .available_monitors()
-            .find(|m| {
-                let a = area(m);
-                pointer
-                    .is_some_and(|(x, y)| x >= a.x && x < a.right() && y >= a.y && y < a.bottom())
-            })
-            .or_else(|| el.primary_monitor())
-            .or_else(|| el.available_monitors().next())
-        else {
+        let Some(native) = self.pointer_monitor(el) else {
             return;
         };
-        let native = area(&monitor);
-        self.last_monitor = Some(monitor);
         if !self.sketches.iter().any(|l| l.native == native) {
-            let Some(layer) = self.open_layer(el, native, None, Vec::new()) else {
+            let Some(layer) = self.open_layer(el, native, None, Vec::new(), false) else {
                 self.toast(
                     el,
                     "Could not draw on the screen".into(),
@@ -2349,9 +2376,14 @@ impl App {
             self.sketches.push(layer);
         }
         if let Some(layer) = self.sketches.iter_mut().find(|l| l.native == native) {
+            layer.snipped = false;
             set_layer_drawing(layer, true);
         }
-        // A running recording can still be stopped.
+        self.raise_recording_hud();
+    }
+
+    /// A running recording can still be stopped while drawing.
+    fn raise_recording_hud(&self) {
         for win in &self.huds {
             if matches!(win.hud, Hud::Recording { .. }) {
                 crate::platform::bring_to_top(&win.window);
@@ -2359,12 +2391,130 @@ impl App {
         }
     }
 
-    /// Stop drawing on the live screen but leave the drawings there. Returns
-    /// whether the user was drawing.
-    fn rest_sketches(&mut self) -> bool {
+    /// The monitor under the pointer, which becomes the last one used.
+    fn pointer_monitor(&mut self, el: &ActiveEventLoop) -> Option<RectI> {
+        let pointer = crate::platform::cursor_pos();
+        let area = |m: &MonitorHandle| {
+            let (p, s) = (m.position(), m.size());
+            RectI::new(p.x, p.y, s.width as i32, s.height as i32)
+        };
+        let monitor = el
+            .available_monitors()
+            .find(|m| {
+                let a = area(m);
+                pointer
+                    .is_some_and(|(x, y)| x >= a.x && x < a.right() && y >= a.y && y < a.bottom())
+            })
+            .or_else(|| el.primary_monitor())
+            .or_else(|| el.available_monitors().next())?;
+        let native = area(&monitor);
+        self.last_monitor = Some(monitor);
+        Some(native)
+    }
+
+    /// The "quick draw" shortcut went down: draw until it is let go.
+    fn open_quick(&mut self, el: &ActiveEventLoop) {
+        let drawing = |l: &LayerWin| l.overlay.is_drawing();
+        if self.covers_screen()
+            || self.capturing
+            || self.settle.is_some()
+            || self.scrolling.is_some()
+            || self.quick.is_some()
+            || self.sketches.iter().chain(&self.layer).any(drawing)
+        {
+            return;
+        }
+        let Some(native) = self.pointer_monitor(el) else {
+            return;
+        };
+        let Some(mut layer) = self.open_layer(el, native, None, Vec::new(), true) else {
+            return;
+        };
+        set_layer_drawing(&mut layer, true);
+        self.quick = Some(layer);
+        self.raise_recording_hud();
+    }
+
+    /// It was let go: the drawing disappears.
+    fn close_quick(&mut self) {
+        if let Some(layer) = self.quick.take() {
+            drop_layer(layer);
+            // Its window does not hear about the keys any more.
+            self.mods = Mods::default();
+            self.record_quick();
+        }
+    }
+
+    /// Show the quick drawing in a running recording of the same monitor.
+    fn record_quick(&self) {
+        if let Some(layer) = &self.layer {
+            let mut all = layer.overlay.markup();
+            if let Some(quick) = self.quick.as_ref().filter(|q| q.native == layer.native) {
+                all.extend(quick.overlay.markup());
+            }
+            layer.markup.set(all);
+        }
+    }
+
+    /// The drawings a finished snip took with it leave the screen.
+    fn drop_snipped_sketches(&mut self) {
+        for i in (0..self.sketches.len()).rev() {
+            if self.sketches[i].snipped {
+                drop_layer(self.sketches.remove(i));
+            }
+        }
+    }
+
+    /// Go on with the drawing a snip interrupted.
+    fn resume_sketches(&mut self) {
+        for layer in &mut self.sketches {
+            if std::mem::take(&mut layer.snipped) {
+                set_layer_drawing(layer, true);
+            }
+        }
+    }
+
+    /// Take a picture of the screen under a drawing, with the drawing on it
+    /// but without its toolbar; `SketchShot` follows.
+    fn shoot_sketch(&mut self, index: usize, kind: Finish) {
+        if self.capturing {
+            return;
+        }
+        let Some(layer) = self.sketches.get(index) else {
+            return;
+        };
+        self.capturing = true;
+        crate::platform::cloak(&layer.window, true);
+        let (native, markup) = (layer.native, layer.markup.clone());
+        // A message about the last one does not belong in the picture.
+        self.huds.retain(|h| !matches!(h.hud, Hud::Toast { .. }));
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            // Give the screen a moment to show it without the drawing.
+            std::thread::sleep(Duration::from_millis(80));
+            let result = capture::capture_all(false).and_then(|cap| {
+                let shot = cap.shots.into_iter().find(|s| s.native == native);
+                let mut shot = shot.ok_or("The screen is gone")?;
+                markup.draw(&mut shot.px, shot.w, shot.h, (0, 0));
+                Ok(Image {
+                    w: shot.w,
+                    h: shot.h,
+                    rgba: crate::gfx::argb_to_rgba(&shot.px),
+                })
+            });
+            let _ = proxy.send_event(UserEvent::SketchShot(result, kind));
+        });
+    }
+
+    /// Stop drawing on the live screen but leave the drawings there, for a
+    /// snip of them if `snip`. Returns whether the user was drawing.
+    fn rest_sketches(&mut self, snip: bool) -> bool {
         let mut was_drawing = false;
         for layer in &mut self.sketches {
-            was_drawing |= set_layer_drawing(layer, false);
+            if set_layer_drawing(layer, false) {
+                was_drawing = true;
+                layer.snipped = snip;
+            }
         }
         // Nothing drawn: nothing to keep.
         for i in (0..self.sketches.len()).rev() {
@@ -2399,12 +2549,12 @@ impl App {
         }
     }
 
-    /// An event for the recording's layer, or for a drawing on the live
-    /// screen (its index).
-    fn layer_event(&mut self, sketch: Option<usize>, event: WindowEvent) {
-        let layer = match sketch {
-            Some(i) => self.sketches.get_mut(i),
-            None => self.layer.as_mut(),
+    /// An event for one of the windows that are drawn on.
+    fn layer_event(&mut self, id: LayerId, event: WindowEvent) {
+        let layer = match id {
+            LayerId::Recording => self.layer.as_mut(),
+            LayerId::Sketch(i) => self.sketches.get_mut(i),
+            LayerId::Quick => self.quick.as_mut(),
         };
         let Some(layer) = layer else {
             return;
@@ -2458,6 +2608,10 @@ impl App {
             WindowEvent::KeyboardInput {
                 is_synthetic: true, ..
             } => return,
+            // Nor are the keys that are held to draw.
+            WindowEvent::KeyboardInput { event, .. } if event.repeat && id == LayerId::Quick => {
+                return
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let key = overlay_key(&event.logical_key);
                 let control_key = matches!(
@@ -2483,11 +2637,17 @@ impl App {
         if ov.take_dirty() {
             draw_layer(layer);
         }
-        if matches!(layer.overlay.take_outcome(), Some(Outcome::Cancel)) {
-            match sketch {
-                Some(_) => self.close_sketches(),
-                None => self.set_drawing(false),
+        let outcome = layer.overlay.take_outcome();
+        match (id, outcome) {
+            (LayerId::Recording, Some(Outcome::Cancel)) => self.set_drawing(false),
+            (LayerId::Sketch(_), Some(Outcome::Cancel)) => self.close_sketches(),
+            (LayerId::Quick, Some(Outcome::Cancel)) => self.close_quick(),
+            (LayerId::Quick, _) => self.record_quick(),
+            (LayerId::Sketch(_), Some(Outcome::Finish(kind, img))) => {
+                self.pending = Some((kind, img));
             }
+            (LayerId::Sketch(i), Some(Outcome::WithScreen(kind))) => self.shoot_sketch(i, kind),
+            _ => {}
         }
     }
 
@@ -3034,7 +3194,8 @@ impl App {
                 }
             }
         }
-        for layer in self.layer.iter_mut().chain(&mut self.sketches) {
+        let layers = self.layer.iter_mut().chain(&mut self.sketches);
+        for layer in layers.chain(&mut self.quick) {
             layer.overlay.tick();
             if layer.overlay.take_dirty() {
                 draw_layer(layer);
@@ -3081,7 +3242,7 @@ impl App {
                 }
             }
         }
-        for layer in self.layer.iter().chain(&self.sketches) {
+        for layer in self.layer.iter().chain(&self.sketches).chain(&self.quick) {
             if let Some(t) = layer.overlay.next_wakeup() {
                 consider(t);
             }
@@ -3264,9 +3425,10 @@ impl App {
         let p = self.proxy.clone();
         global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(
             move |e: global_hotkey::GlobalHotKeyEvent| {
-                if e.state() == global_hotkey::HotKeyState::Pressed {
-                    let _ = p.send_event(UserEvent::Hotkey(e.id()));
-                }
+                let _ = p.send_event(match e.state() {
+                    global_hotkey::HotKeyState::Pressed => UserEvent::Hotkey(e.id()),
+                    global_hotkey::HotKeyState::Released => UserEvent::HotkeyReleased(e.id()),
+                });
             },
         ));
 
@@ -3367,7 +3529,7 @@ impl App {
         if let Some(layer) = &self.layer {
             layer.window.set_content_protected(hide);
         }
-        for sketch in &self.sketches {
+        for sketch in self.sketches.iter().chain(&self.quick) {
             sketch.window.set_content_protected(hide);
         }
         for pin in &self.pins {
@@ -3842,6 +4004,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Ok(cap) => self.open_session(el, cap, req, None),
                     Err(e) => {
                         eprintln!("krab: {e}");
+                        self.resume_sketches();
                         self.toast(el, "Screen capture failed".into(), e, None, None);
                     }
                 }
@@ -3924,12 +4087,28 @@ impl ApplicationHandler<UserEvent> for App {
                         ..Request::default()
                     },
                     Some(Slot::Draw) => return self.toggle_sketch(el),
+                    Some(Slot::QuickDraw) => return self.open_quick(el),
                     Some(Slot::ClearDrawings) => return self.clear_drawings(),
                     Some(Slot::Settings) => return self.open_settings(el),
                     Some(Slot::Snip | Slot::SnipAlt) => Request::default(),
                     None => return,
                 };
                 self.request(el, req);
+            }
+            UserEvent::HotkeyReleased(id) => {
+                // Also when the shortcut was changed in the meantime.
+                let slot = self.hotkeys.as_ref().and_then(|h| h.slot(id));
+                if matches!(slot, None | Some(Slot::QuickDraw)) {
+                    self.close_quick();
+                }
+            }
+            UserEvent::SketchShot(result, kind) => {
+                self.capturing = false;
+                self.cloak_sketches(false);
+                match result {
+                    Ok(img) => self.pending = Some((kind, img)),
+                    Err(e) => self.toast(el, "Screen capture failed".into(), e, None, None),
+                }
             }
             UserEvent::Menu(id) => self.menu(el, &id),
             UserEvent::RecordingDone(result) => {
@@ -4046,6 +4225,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Scrolled(result) => {
                 self.scrolling = None;
                 self.cloak_sketches(false);
+                self.resume_sketches();
                 self.huds
                     .retain(|h| !matches!(h.hud, Hud::Scrolling { .. }));
                 match result {
@@ -4088,9 +4268,11 @@ impl ApplicationHandler<UserEvent> for App {
                 draw_overlay(win);
             }
         } else if self.layer.as_ref().is_some_and(|l| l.window.id() == id) {
-            self.layer_event(None, event);
+            self.layer_event(LayerId::Recording, event);
+        } else if self.quick.as_ref().is_some_and(|l| l.window.id() == id) {
+            self.layer_event(LayerId::Quick, event);
         } else if let Some(idx) = self.sketches.iter().position(|l| l.window.id() == id) {
-            self.layer_event(Some(idx), event);
+            self.layer_event(LayerId::Sketch(idx), event);
         } else if let Some(idx) = self.huds.iter().position(|h| h.window.id() == id) {
             self.hud_event(idx, event);
         } else if self.settings.as_ref().is_some_and(|s| s.window.id() == id) {

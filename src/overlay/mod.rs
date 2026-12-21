@@ -8,6 +8,7 @@
 
 mod apps;
 mod edit;
+mod fill;
 mod layout;
 mod menu;
 mod render;
@@ -98,6 +99,8 @@ pub enum Btn {
     Done,
     /// Live markup: remove everything drawn.
     Clear,
+    /// Drawing on the screen: choose how to save or copy the drawing.
+    Save,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +155,8 @@ pub enum Finish {
     /// A new file in the screenshots folder, whatever the settings say.
     SaveCopy,
     SaveAs,
+    /// Only the markup, on nothing: always a PNG in the screenshots folder.
+    SaveDrawing,
     OpenExternal,
     ExtractText,
     /// Copy the selected image and open Google Lens.
@@ -166,6 +171,9 @@ pub enum Outcome {
     /// Back from full screen to a window.
     LeaveFullscreen,
     Finish(Finish, Image),
+    /// Take a picture of the screen under this drawing, put the drawing on it
+    /// and finish with that. The drawing stays open.
+    WithScreen(Finish),
     /// Translate the selected image while keeping the overlay interactive.
     Translate(Image, String),
     /// Close, wait this many seconds, then start over with a fresh capture.
@@ -616,6 +624,8 @@ pub struct Overlay {
     live_idle: bool,
     /// The live layer is for drawing on the screen, without a recording.
     sketch: bool,
+    /// A sketch that lasts only as long as its shortcut is held: no toolbar.
+    quick: bool,
     /// Tests stop the clock to check what a fade looks like part way.
     #[cfg(test)]
     clock: Option<Instant>,
@@ -748,6 +758,7 @@ impl Overlay {
             live: false,
             live_idle: false,
             sketch: false,
+            quick: false,
             #[cfg(test)]
             clock: None,
         }
@@ -797,6 +808,14 @@ impl Overlay {
         let screen = RectI::new(0, 0, w as i32, h as i32);
         let mut ov = Self::live(w, h, scale, screen, color);
         ov.sketch = true;
+        ov
+    }
+
+    /// A sketch for as long as a shortcut is held: the pen, and nothing else
+    /// on the screen.
+    pub fn quick_sketch(w: u32, h: u32, scale: f32, color: Color) -> Self {
+        let mut ov = Self::sketch(w, h, scale, color);
+        ov.quick = true;
         ov
     }
 
@@ -1691,10 +1710,78 @@ impl Overlay {
         })
     }
 
+    /// Only the markup, cut to its size, on a transparent background.
+    pub fn drawing(&self) -> Option<Image> {
+        let sel = self.sel.as_ref()?.rect;
+        // An edited picture may be shown smaller than it is.
+        let (src, k, o) = match &self.picture {
+            Some(p) => (
+                Source {
+                    px: &p.px,
+                    w: p.w,
+                    h: p.h,
+                },
+                p.w as f32 / p.at.w.max(1.0),
+                Pt::new(p.at.x, p.at.y),
+            ),
+            None => (
+                Source {
+                    px: &self.px,
+                    w: self.w,
+                    h: self.h,
+                },
+                1.0,
+                Pt::new(0.0, 0.0),
+            ),
+        };
+        let list: Vec<Annotation> = self
+            .markup()
+            .iter()
+            .map(|a| a.mapped(k, -o.x * k, -o.y * k))
+            .collect();
+        let area = RectF::new((sel.x - o.x) * k, (sel.y - o.y) * k, sel.w * k, sel.h * k);
+        let r = list
+            .iter()
+            .map(|a| a.bounds())
+            .reduce(|a, b| a.union(&b))?
+            .inflate(6.0 * self.scale * k)
+            .round_out()
+            .intersect(&area.round())
+            .intersect(&RectI::new(0, 0, src.w as i32, src.h as i32));
+        if r.is_empty() {
+            return None;
+        }
+        let (w, h) = (r.w as u32, r.h as u32);
+        let mut out = vec![0; (w * h) as usize];
+        let mut c = Canvas::new(&mut out, w, h).with_offset(-r.x as f32, -r.y as f32);
+        for a in &list {
+            a.draw(&mut c, &src, self.scale * k);
+        }
+        Some(Image {
+            w,
+            h,
+            rgba: crate::gfx::premul_argb_to_rgba(&out),
+        })
+    }
+
+    /// Finish with the markup alone, or on the live screen with a picture of
+    /// what is under it. A sketch stays open.
+    fn finish_drawing(&mut self, kind: Finish, with_screen: bool) {
+        self.commit_text();
+        if with_screen && !self.annotations.is_empty() {
+            self.outcome = Some(Outcome::WithScreen(kind));
+        } else if let Some(img) = self.drawing() {
+            self.outcome = Some(Outcome::Finish(kind, img));
+        } else {
+            self.flash("Nothing drawn yet");
+        }
+    }
+
     // ---- input: pointer ----------------------------------------------------
 
     pub fn set_mods(&mut self, mods: Mods) {
-        self.mods = mods;
+        // The keys that keep a quick sketch open mean nothing else.
+        self.mods = if self.quick { Mods::default() } else { mods };
     }
 
     /// Show or hide the pixel magnifier while selecting (tapping Alt toggles it).
@@ -2025,6 +2112,7 @@ impl Overlay {
                     tip: None,
                 });
             }
+            Tool::Fill => self.fill_at(p),
             Tool::Eraser => {
                 self.drag = Drag::Erase {
                     checkpointed: false,
@@ -2099,14 +2187,17 @@ impl Overlay {
                         | Shape::Blur(r)
                         | Shape::Fill(r)
                         | Shape::Magnify { r, .. } => r.w >= 3.0 && r.h >= 3.0,
-                        Shape::Text { .. } | Shape::Step { .. } | Shape::Callout { .. } => true,
+                        Shape::Text { .. }
+                        | Shape::Step { .. }
+                        | Shape::Callout { .. }
+                        | Shape::Area(_) => true,
                     };
                     if keep {
                         self.checkpoint();
                         // Shapes stay picked so they can be adjusted at once;
                         // freehand ink does not, so the next stroke can start
                         // right on top of it.
-                        let pick = !matches!(d.shape, Shape::Stroke { .. });
+                        let pick = !self.quick && !matches!(d.shape, Shape::Stroke { .. });
                         self.annotations.push(d);
                         if pick {
                             self.picked = Some(self.annotations.len() - 1);
@@ -2406,6 +2497,19 @@ impl Overlay {
         if self.asking {
             return self.question_key(key);
         }
+        if self.quick {
+            match key {
+                Key::Escape => self.step_back(),
+                Key::Char(c) => {
+                    let c = c.to_ascii_lowercase();
+                    if matches!(c, 'p' | 'h' | 'l' | 'a' | 'r' | 'e' | 'd') {
+                        self.plain_shortcut(c);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(menu) = &mut self.menu {
             match menu.input {
                 menu::MenuInput::Languages => match key {
@@ -2575,13 +2679,24 @@ impl Overlay {
 
     fn ctrl_shortcut(&mut self, c: char) {
         let c = c.to_ascii_lowercase();
+        if self.sketch && matches!(c, 's' | 'c') {
+            let kind = match (c, self.mods.shift) {
+                ('c', _) => Finish::Copy,
+                (_, true) => Finish::SaveDrawing,
+                _ => Finish::SaveCopy,
+            };
+            return self.finish_drawing(kind, !self.mods.shift);
+        }
         if self.live && !matches!(c, 'z' | 'y' | 'd') {
             return;
         }
         match c {
             'c' => self.confirm(),
             'l' if !self.windowed => self.activate(Btn::Lifetime),
-            's' if self.sel.is_some() && self.ui.kind == Kind::Snip => self.finish(Finish::SaveAs),
+            's' if self.sel.is_some() && self.ui.kind == Kind::Snip => match self.mods.shift {
+                true => self.finish_drawing(Finish::SaveDrawing, false),
+                false => self.finish(Finish::SaveAs),
+            },
             't' if self.sel.is_some() && self.ui.kind == Kind::Snip => self.finish(Finish::Pin),
             'u' if self.sel.is_some() && self.ui.kind == Kind::Snip => self.finish(Finish::Upload),
             'z' if self.mods.shift => self.redo(),
@@ -2633,6 +2748,7 @@ impl Overlay {
             'a' => Tool::Arrow,
             'r' => Tool::Rect,
             'e' | 'o' => Tool::Ellipse,
+            'd' => Tool::Fill,
             't' => Tool::Text,
             'b' => Tool::Pixelate,
             'g' => Tool::Blur,
@@ -2654,7 +2770,7 @@ impl Overlay {
     fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
         self.palette = false;
-        if matches!(tool, Tool::Eraser | Tool::Pipette) {
+        if !self.edits_markup() {
             self.picked = None;
         }
         if tool != Tool::Select {
@@ -2826,7 +2942,7 @@ impl Overlay {
 
     /// The tools that act on markup rather than draw it.
     fn edits_markup(&self) -> bool {
-        !matches!(self.tool, Tool::Eraser | Tool::Pipette)
+        !matches!(self.tool, Tool::Fill | Tool::Eraser | Tool::Pipette)
     }
 
     /// A press that picks, moves or reshapes markup. False when it did
@@ -3032,7 +3148,7 @@ impl Overlay {
     fn btn_enabled(&self, btn: Btn) -> bool {
         match btn {
             Btn::Undo => !self.undo.is_empty() || self.text_edit.is_some(),
-            Btn::Clear => !self.annotations.is_empty() || self.text_edit.is_some(),
+            Btn::Clear | Btn::Save => !self.annotations.is_empty() || self.text_edit.is_some(),
             Btn::Redo => !self.redo.is_empty(),
             Btn::Mode(Mode::Freeform) => self.ui.kind == Kind::Snip,
             _ => true,
@@ -3139,6 +3255,17 @@ impl Overlay {
                     .map(|sl| sl.rect);
                 if let Some(r) = slot {
                     self.open_more_menu(r);
+                }
+            }
+            Btn::Save => {
+                let bars = self.bars();
+                let slot = bars
+                    .iter()
+                    .flat_map(|b| b.slots.iter())
+                    .find(|sl| sl.btn == Btn::Save)
+                    .map(|sl| sl.rect);
+                if let Some(r) = slot {
+                    self.open_save_menu(r);
                 }
             }
             Btn::Copy => self.finish(Finish::Copy),
