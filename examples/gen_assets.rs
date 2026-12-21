@@ -309,7 +309,8 @@ fn taskbar(c: &mut Canvas, f: &Fonts) -> RectF {
         );
     }
     // Krab lives in the tray.
-    krab::brand::draw_mark(c, r(LW - 150.0, y + 11.0, 24.0, 24.0), false);
+    let tray = r(LW - 150.0, y + 11.0, 24.0, 24.0);
+    krab::brand::draw_mark(c, tray, krab::brand::current(), true);
     f.regular.draw(
         c,
         "14:35",
@@ -661,7 +662,8 @@ fn banner(shot: &[u32]) -> (Vec<u32>, u32, u32) {
     );
 
     // Left: identity.
-    krab::brand::draw_mark(&mut c, RectF::new(96.0, 110.0, 150.0, 150.0), true);
+    let icon = RectF::new(96.0, 110.0, 150.0, 150.0);
+    krab::brand::draw_mark(&mut c, icon, krab::brand::current(), false);
     f.bold
         .draw(&mut c, "Krab", 276.0, 232.0, 128.0, Color::WHITE);
     f.semi.draw(
@@ -767,52 +769,13 @@ fn scene_settings() -> (Vec<u32>, u32, u32) {
     (px, w, h)
 }
 
-/// PNG-compressed ICO with the usual Windows sizes.
-fn write_ico(path: &str) {
-    let sizes = [16u32, 24, 32, 48, 64, 128, 256];
-    let pngs: Vec<Vec<u8>> = sizes
-        .iter()
-        .map(|s| {
-            // The badge needs room to read; tiny sizes use the bare crab.
-            let rgba = krab::brand::mark_rgba(*s, *s >= 32);
-            let mut out = Vec::new();
-            image::write_buffer_with_format(
-                &mut std::io::Cursor::new(&mut out),
-                &rgba,
-                *s,
-                *s,
-                image::ColorType::Rgba8,
-                image::ImageFormat::Png,
-            )
-            .expect("encode png");
-            out
-        })
-        .collect();
-    let mut ico = Vec::new();
-    ico.extend_from_slice(&[0, 0, 1, 0]);
-    ico.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
-    let mut offset = 6 + 16 * sizes.len() as u32;
-    for (s, png) in sizes.iter().zip(&pngs) {
-        let dim = if *s >= 256 { 0u8 } else { *s as u8 };
-        ico.extend_from_slice(&[dim, dim, 0, 0, 1, 0, 32, 0]);
-        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
-        ico.extend_from_slice(&offset.to_le_bytes());
-        offset += png.len() as u32;
-    }
-    for png in &pngs {
-        ico.extend_from_slice(png);
-    }
-    std::fs::write(path, ico).expect("write ico");
-    println!("wrote {path}");
-}
-
 fn main() {
     std::fs::create_dir_all("assets").unwrap();
 
-    write_ico("assets/icon.ico");
-    let icon = krab::brand::mark_rgba(512, true);
-    image::save_buffer("assets/icon.png", &icon, 512, 512, image::ColorType::Rgba8).unwrap();
-    println!("wrote assets/icon.png");
+    let mark = krab::brand::current();
+    std::fs::write("assets/icon.ico", krab::brand::ico(mark)).unwrap();
+    std::fs::write("assets/icon.png", krab::brand::png(mark, 512, false)).unwrap();
+    println!("wrote assets/icon.ico and assets/icon.png");
 
     let (px, windows) = desktop();
     let (annotate, snip) = scene_annotate(&px, &windows);

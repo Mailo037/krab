@@ -6,6 +6,7 @@
 
 mod captures;
 
+use crate::brand::{self, Mark};
 use crate::config::Config;
 use crate::geom::{Pt, RectF};
 use crate::gfx::icons::{self, Icon};
@@ -198,6 +199,8 @@ enum Hit {
     LifetimeInput,
     /// A spot in the notification position picker (index into `ToastPos::ALL`).
     ToastPos(usize),
+    /// One of the app icons (index into `Mark::ALL`).
+    AppIcon(usize),
     ChangeFolder,
     OpenConfig,
     CheckUpdates,
@@ -361,6 +364,8 @@ enum Row {
     Folder,
     /// Where notifications appear: a small screen with six spots.
     ToastPosition,
+    /// The app icons to choose from.
+    AppIcon,
     /// The space full captures use.
     FullSpace,
     About,
@@ -410,6 +415,7 @@ impl Row {
             }
             Row::Folder => "save to folder location path".into(),
             Row::ToastPosition => "position corner".into(),
+            Row::AppIcon => "app icon logo tray taskbar frame crab orange dark light".into(),
             Row::FullSpace => "full captures storage disk delete".into(),
             Row::About => "version config file check for updates".into(),
         }
@@ -418,6 +424,7 @@ impl Row {
     fn height(&self) -> f32 {
         match self {
             Row::ToastPosition => 120.0,
+            Row::AppIcon => 64.0,
             _ => 48.0,
         }
     }
@@ -699,7 +706,7 @@ impl Settings {
                 if crate::platform::HIDES_FROM_CAPTURE {
                     app.push(Row::Toggle(Toggle::HideFromCapture));
                 }
-                vec![app, vec![Row::About]]
+                vec![app, vec![Row::AppIcon, Row::About]]
             }),
         ]
     }
@@ -1100,6 +1107,12 @@ impl Settings {
                     out.push(Action::Save);
                 }
                 out.push(Action::PreviewToast);
+            }
+            Hit::AppIcon(i) => {
+                if self.cfg.mark() != Mark::ALL[i] {
+                    self.cfg.app_icon = Mark::ALL[i].key().into();
+                    out.push(Action::Save);
+                }
             }
             Hit::ChangeFolder => out.push(Action::PickFolder),
             Hit::OpenConfig => out.push(Action::OpenConfigFile),
@@ -1877,6 +1890,28 @@ impl Settings {
                     hits.push((cell, hit));
                 }
             }
+            Row::AppIcon => {
+                p.text("App icon", lx, cy + 5.0, 13.5, theme::TEXT);
+                let (cell, gap) = (48.0, 8.0);
+                let n = Mark::ALL.len();
+                // The two drawings stand a little apart.
+                let mut x = right - n as f32 * cell - gap;
+                for (i, mark) in Mark::ALL.into_iter().enumerate() {
+                    if i == n / 2 {
+                        x += gap;
+                    }
+                    let r = RectF::new(x, cy - cell / 2.0, cell, cell);
+                    let hit = Hit::AppIcon(i);
+                    if self.cfg.mark() == mark {
+                        p.c.fill_rrect(p.r(r), 14.0 * p.s, SELECTED);
+                    } else if p.hover == Some(hit) {
+                        p.c.fill_rrect(p.r(r), 14.0 * p.s, CONTROL);
+                    }
+                    brand::draw_mark(p.c, p.r(r.inflate(-6.0)), mark, false);
+                    hits.push((r, hit));
+                    x += cell;
+                }
+            }
             Row::FullSpace => {
                 let used = captures::bytes(self.captures.full_bytes);
                 p.text(&format!("{used} used"), lx, cy + 5.0, 13.5, theme::TEXT);
@@ -2142,6 +2177,18 @@ mod tests {
             click_on(&mut s, Hit::Toggle(Toggle::Autostart)),
             vec![Action::SetAutostart(true)]
         );
+    }
+
+    #[test]
+    fn every_app_icon_can_be_picked() {
+        let mut s = settings();
+        assert_eq!(s.cfg.mark(), Mark::FrameOrange);
+        for (i, mark) in Mark::ALL.into_iter().enumerate().rev() {
+            assert_eq!(click_on(&mut s, Hit::AppIcon(i)), vec![Action::Save]);
+            assert_eq!(s.cfg.mark(), mark);
+        }
+        // Picking the one in use changes nothing.
+        assert_eq!(click_on(&mut s, Hit::AppIcon(0)), vec![]);
     }
 
     #[test]

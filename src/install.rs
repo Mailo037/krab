@@ -62,6 +62,17 @@ pub fn refresh() {
     if is_installed() {
         imp::refresh();
     }
+    refresh_icon();
+}
+
+/// Give the entry in the Start or application menu the icon from the config.
+pub fn refresh_icon() {
+    // One after the other: the last one reads the latest config.
+    static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    if is_installed() {
+        imp::refresh_icon();
+    }
 }
 
 /// Copy a file, also when the destination is a running program (Windows
@@ -94,17 +105,17 @@ fn copy_over(src: &Path, dst: &Path) -> Result<(), String> {
 /// The app icon as PNG.
 #[cfg_attr(windows, allow(dead_code))]
 fn icon_png(size: u32) -> Vec<u8> {
-    let rgba = crate::brand::mark_rgba(size, true);
-    let mut out = Vec::new();
-    let _ = image::write_buffer_with_format(
-        &mut std::io::Cursor::new(&mut out),
-        &rgba,
-        size,
-        size,
-        image::ColorType::Rgba8,
-        image::ImageFormat::Png,
-    );
-    out
+    crate::brand::png(crate::config::Config::load().mark(), size, false)
+}
+
+/// Write `data` unless the file holds it already. Returns whether it changed.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn write_if_new(path: &Path, data: &[u8]) -> std::io::Result<bool> {
+    if std::fs::read(path).is_ok_and(|now| now == data) {
+        return Ok(false);
+    }
+    std::fs::write(path, data)?;
+    Ok(true)
 }
 
 #[cfg(any(windows, test))]
@@ -150,6 +161,7 @@ mod imp {
         RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
         REG_SZ,
     };
+    use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
     };
@@ -331,12 +343,14 @@ mod imp {
         let dir = dst.parent().unwrap_or(dst);
         install_launcher(dir).map_err(|e| format!("Console launcher: {e}"))?;
         let exe = dst.display().to_string();
+        let icon = icon_file(dir);
+        write_icon(&icon).map_err(|e| format!("Icon: {e}"))?;
         if let Some(lnk) = shortcut() {
-            create_shortcut(dst, &lnk).map_err(|e| format!("Start menu entry: {e}"))?;
+            create_shortcut(dst, &lnk, &icon).map_err(|e| format!("Start menu entry: {e}"))?;
         }
         // Settings > Apps: name, icon, version and how to uninstall.
         set_sz("DisplayName", "Krab");
-        set_sz("DisplayIcon", &format!("{exe},0"));
+        set_sz("DisplayIcon", &icon.display().to_string());
         set_sz("DisplayVersion", env!("CARGO_PKG_VERSION"));
         set_sz("Publisher", "Krab");
         set_sz("InstallLocation", &dir.display().to_string());
@@ -355,6 +369,42 @@ mod imp {
         if let Some(dir) = installed_exe().and_then(|p| p.parent().map(Path::to_path_buf)) {
             let _ = install_launcher(&dir);
             update_user_path(&dir, true);
+        }
+    }
+
+    /// The icon of the Start menu entry. It has a file of its own, because
+    /// the one inside the program can not be changed.
+    fn icon_file(dir: &Path) -> PathBuf {
+        dir.join("krab.ico")
+    }
+
+    fn write_icon(path: &Path) -> std::io::Result<bool> {
+        let mark = crate::config::Config::load().mark();
+        write_if_new(path, &crate::brand::ico(mark))
+    }
+
+    pub fn refresh_icon() {
+        // Not for a copy that another installer put in place.
+        let Some(exe) = installed_exe().filter(|p| p.exists()) else {
+            return;
+        };
+        let icon = icon_file(exe.parent().unwrap_or(&exe));
+        if !write_icon(&icon).unwrap_or(false) {
+            return;
+        }
+        set_sz("DisplayIcon", &icon.display().to_string());
+        // Only if it is still there: it may have been deleted on purpose.
+        if let Some(lnk) = shortcut().filter(|p| p.exists()) {
+            let _ = create_shortcut(&exe, &lnk, &icon);
+        }
+        // Windows keeps showing the old picture until it is told.
+        unsafe {
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED as i32,
+                SHCNF_IDLIST,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
         }
     }
 
@@ -386,7 +436,7 @@ mod imp {
     }
 
     /// A Start menu shortcut, made through the shell's own COM interface.
-    fn create_shortcut(target: &Path, lnk: &Path) -> windows::core::Result<()> {
+    fn create_shortcut(target: &Path, lnk: &Path, icon: &Path) -> windows::core::Result<()> {
         use windows::core::{Interface, HSTRING};
         use windows::Win32::System::Com::{
             CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER,
@@ -405,7 +455,7 @@ mod imp {
                 link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
             }
             link.SetDescription(&HSTRING::from("Snip, annotate and record the screen"))?;
-            link.SetIconLocation(&HSTRING::from(target.as_os_str()), 0)?;
+            link.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0)?;
             let file: IPersistFile = link.cast()?;
             file.Save(&HSTRING::from(lnk.as_os_str()), true)?;
         }
@@ -509,6 +559,11 @@ mod imp {
         }
     }
 
+    /// The bundle is signed: a new icon in it would mean a new signature and
+    /// asking again for the permission to record the screen, so it keeps the
+    /// one it was installed with.
+    pub fn refresh_icon() {}
+
     pub fn uninstall() -> Result<(), String> {
         if let Some(app) = app() {
             if app.exists() {
@@ -548,14 +603,7 @@ mod imp {
 
     pub fn install(src: &Path, dst: &Path) -> Result<(), String> {
         copy_over(src, dst)?;
-        for size in ICON_SIZES {
-            if let Some(p) = icon_file(size) {
-                if let Some(d) = p.parent() {
-                    let _ = std::fs::create_dir_all(d);
-                }
-                std::fs::write(&p, icon_png(size)).map_err(|e| format!("{}: {e}", p.display()))?;
-            }
-        }
+        write_icons()?;
         let exe = dst.display();
         let entry = format!(
             "[Desktop Entry]\n\
@@ -592,7 +640,26 @@ mod imp {
         Ok(())
     }
 
+    fn write_icons() -> Result<(), String> {
+        for size in ICON_SIZES {
+            if let Some(p) = icon_file(size) {
+                if let Some(d) = p.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                write_if_new(&p, &icon_png(size)).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn refresh() {}
+
+    pub fn refresh_icon() {
+        // Not for a copy that a package manager put in place.
+        if installed_exe().is_some_and(|p| p.exists()) {
+            let _ = write_icons();
+        }
+    }
 
     pub fn uninstall() -> Result<(), String> {
         let mut files: Vec<PathBuf> = ICON_SIZES.iter().filter_map(|s| icon_file(*s)).collect();

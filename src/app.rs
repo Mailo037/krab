@@ -349,6 +349,7 @@ struct SettingsWin {
 }
 
 pub fn run(cfg: Config, launch: Launch) -> Result<(), String> {
+    crate::brand::set_current(cfg.mark());
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "macos")]
     {
@@ -607,13 +608,18 @@ fn create_overlay_window(
     Some(Rc::new(window))
 }
 
+/// Krab's icon for the title bar and the taskbar.
+fn window_icon() -> Option<winit::window::Icon> {
+    let rgba = crate::brand::mark_rgba(crate::brand::current(), 64, false);
+    winit::window::Icon::from_rgba(rgba, 64, 64).ok()
+}
+
 /// An ordinary window, still hidden, for which Krab draws the title bar.
 /// `min` is its smallest size in logical pixels.
 fn own_window_attributes(
     min: (f32, f32),
     hide_from_capture: bool,
 ) -> winit::window::WindowAttributes {
-    let icon = || winit::window::Icon::from_rgba(crate::brand::mark_rgba(64, true), 64, 64).ok();
     let attrs = Window::default_attributes()
         .with_title("Krab")
         .with_min_inner_size(winit::dpi::LogicalSize::new(min.0, min.1))
@@ -621,14 +627,14 @@ fn own_window_attributes(
         .with_resizable(true)
         .with_content_protected(hide_from_capture)
         .with_visible(false)
-        .with_window_icon(icon());
+        .with_window_icon(window_icon());
     #[cfg(windows)]
     let attrs = {
         use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
         attrs
             .with_undecorated_shadow(true)
             .with_corner_preference(CornerPreference::Round)
-            .with_taskbar_icon(icon())
+            .with_taskbar_icon(window_icon())
             .with_drag_and_drop(false)
     };
     attrs
@@ -3540,6 +3546,29 @@ impl App {
         }
     }
 
+    /// Show the icon picked in the settings everywhere, if it is a new one.
+    fn apply_icon(&self) {
+        if !crate::brand::set_current(self.cfg.mark()) {
+            return;
+        }
+        if let Some(t) = &self.tray {
+            t.set_icon();
+        }
+        let editors = self.session.iter().chain(&self.parked);
+        let editors = editors.filter(|s| s.is_window()).flat_map(|s| &s.wins);
+        let windows = editors.map(|w| &w.window);
+        for window in windows.chain(self.settings.as_ref().map(|sw| &sw.window)) {
+            window.set_window_icon(window_icon());
+            #[cfg(windows)]
+            {
+                use winit::platform::windows::WindowExtWindows;
+                window.set_taskbar_icon(window_icon());
+            }
+        }
+        // The Start menu entry; drawing all the sizes takes a moment.
+        std::thread::spawn(crate::install::refresh_icon);
+    }
+
     // ---- settings window ---------------------------------------------------
 
     fn open_settings(&mut self, el: &ActiveEventLoop) {
@@ -3788,6 +3817,7 @@ impl App {
                     t.set_lifetime(self.cfg.lifetime_seconds);
                 }
                 self.apply_capture_protection();
+                self.apply_icon();
             }
             Action::SuspendHotkeys => {
                 if let Some(h) = &mut self.hotkeys {
@@ -4044,6 +4074,7 @@ impl ApplicationHandler<UserEvent> for App {
                     t.set_lifetime(self.cfg.lifetime_seconds);
                 }
                 self.apply_capture_protection();
+                self.apply_icon();
                 if let Some(sw) = &mut self.settings {
                     sw.ui.cfg = self.cfg.clone();
                     sw.ui.invalidate();
@@ -4401,7 +4432,7 @@ mod tray {
             proxy: EventLoopProxy<UserEvent>,
         ) -> Result<Tray, String> {
             use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-            use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+            use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
             let menu = Menu::new();
             let mut snip = None;
@@ -4443,14 +4474,11 @@ mod tray {
                 }
             }));
 
-            let size = 64;
-            let icon = Icon::from_rgba(crate::brand::mark_rgba(size, false), size, size)
-                .map_err(|e| e.to_string())?;
             let icon = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_menu_on_left_click(false)
                 .with_tooltip(tooltip(snip_hotkey))
-                .with_icon(icon)
+                .with_icon(tray_picture()?)
                 .build()
                 .map_err(|e| e.to_string())?;
             let tray = Tray {
@@ -4463,6 +4491,11 @@ mod tray {
             };
             tray.set_history(&[]);
             Ok(tray)
+        }
+
+        /// Show the icon in use now.
+        pub fn set_icon(&self) {
+            let _ = self.icon.set_icon(tray_picture().ok());
         }
 
         /// List the newest snips under "Recent snips".
@@ -4522,6 +4555,13 @@ mod tray {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    fn tray_picture() -> Result<tray_icon::Icon, String> {
+        let size = 64;
+        let rgba = crate::brand::mark_rgba(crate::brand::current(), size, true);
+        tray_icon::Icon::from_rgba(rgba, size, size).map_err(|e| e.to_string())
+    }
+
     fn tooltip(snip_hotkey: Option<&str>) -> String {
         match snip_hotkey {
             Some(h) => format!("Krab - {} to snip", crate::hotkey::display(h)),
@@ -4563,7 +4603,7 @@ mod tray {
                 .iter()
                 .map(|&size| {
                     // StatusNotifierItem wants ARGB32 in network byte order.
-                    let rgba = crate::brand::mark_rgba(size, false);
+                    let rgba = crate::brand::mark_rgba(crate::brand::current(), size, true);
                     let data = rgba
                         .chunks_exact(4)
                         .flat_map(|p| [p[3], p[0], p[1], p[2]])
@@ -4667,6 +4707,11 @@ mod tray {
 
         pub fn set_lifetime(&self, lifetime: u32) {
             self.handle.update(move |t| t.lifetime = lifetime);
+        }
+
+        /// Show the icon in use now: every update reads it again.
+        pub fn set_icon(&self) {
+            self.handle.update(|_| {});
         }
 
         pub fn set_history(&self, entries: &[crate::history::Entry]) {

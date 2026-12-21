@@ -1,5 +1,6 @@
 //! User configuration (`config.toml`).
 
+use crate::brand::Mark;
 use crate::gfx::{theme, Color};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -86,6 +87,8 @@ pub struct Config {
     pub color_format: String,
     /// What text in a snip is translated to (a code from `ocr::LANGUAGES`).
     pub translate_language: String,
+    /// Which icon Krab shows (a key of `brand::Mark`).
+    pub app_icon: String,
     /// The settings window shows its navigation as icons only.
     pub settings_rail: bool,
     /// Show the captures as "grid" or "list".
@@ -155,6 +158,7 @@ impl Default for Config {
             record_encoder: "auto".into(),
             color_format: "hex".into(),
             translate_language: "en".into(),
+            app_icon: Mark::ALL[0].key().into(),
             settings_rail: false,
             captures_view: "grid".into(),
             captures_size: 140,
@@ -322,6 +326,7 @@ impl Config {
             .find(|(code, _)| code.eq_ignore_ascii_case(language))
             .map_or("en", |(code, _)| code)
             .into();
+        self.app_icon = self.mark().key().into();
         if self.captures_view != "list" {
             self.captures_view = "grid".into();
         }
@@ -376,6 +381,7 @@ impl Config {
              # lifetime_delete_file: true deletes the saved file when a timed snip expires\n\
              # lifetime_clear_clipboard: true removes the snip from the clipboard when it expires\n\
              # auto_update:     true installs new versions automatically, false only via `krab --update`\n\
+             # app_icon:        frame-orange | frame-dark | frame-light | crab-orange | crab-dark | crab-light\n\
              # captures_view:   grid | list (the Captures page in the settings)\n\
              # captures_size:   104 to 600, how wide the pictures in the grid are\n\
              # full_captures:   true keeps everything on screen with every snip, to edit it again (beta)\n\
@@ -403,6 +409,11 @@ impl Config {
             .or_else(|| dirs::home_dir().map(|h| h.join("Videos")))
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Screen Recordings")
+    }
+
+    /// The icon Krab shows.
+    pub fn mark(&self) -> Mark {
+        Mark::parse(&self.app_icon)
     }
 
     pub fn quick_copy(&self) -> bool {

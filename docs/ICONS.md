@@ -18,7 +18,7 @@ cargo run --example icon_sheet
 ```
 
 writes `target/icon-sheet.png`: every icon large on its grid (with the safe area outlined in orange), at toolbar
-size on a 2x display and on a 1x display, and the Krab mark at app-icon and tray sizes. Keep it open while you
+size on a 2x display and on a 1x display, and every app icon at app and tray sizes. Keep it open while you
 draw and re-run the command after every change.
 
 ## The style
@@ -95,14 +95,29 @@ Stop    stroke: ""   fill: "R 6.5 6.5 11 11 3.6"
 
 ## The Krab mark (app and tray icon)
 
-The crab is drawn in `src/brand.rs` on a 100 x 100 grid from a handful of shapes: an oval shell, two claws
-(discs with a wedge cut out, outlined in the same colour so their tips are round), round-capped lines for arms,
-legs and eye stalks, and circles for the eyes.
+`src/brand.rs` draws the app icon on a 1024 x 1024 grid. There are two drawings, each in three colours, and
+`app_icon` in the config (or *Settings > App > App icon*) picks one:
 
-- `draw_mark(canvas, rect, badge: true)` puts it on a dark *squircle* tile - a superellipse, rounder than a
-  rounded rectangle - with four rounded selection corners. This is the app icon.
-- `badge: false` draws the crab alone; it is used for the tray and for icon sizes below 32 px, where the tile
-  would leave too little room.
+| Drawing | Names |
+|---|---|
+| The corners of a selection with two eyes in it | `frame-orange` (the default), `frame-dark`, `frame-light` |
+| A crab with raised claws | `crab-orange`, `crab-dark`, `crab-light` |
+
+They all follow the same recipe:
+
+- a rounded tile with a soft gradient and a thin light edge,
+- a simple sign made of thick, round-ended strokes, with a gradient and a light edge of its own,
+- a soft shadow below the sign.
+
+`draw_mark(canvas, rect, mark, small)` draws the icon. `small: true` makes the sign bigger on its tile; it is used
+for the tray and for icon sizes below 32 px. `draw_sign` draws the sign alone in one colour, for notifications.
+
+A new icon needs a variant in `enum Mark`, a place in `Mark::ALL`, a name in `key()`, its strokes in `parts()` and
+its colours in `colors()`. The settings window shows everything in `Mark::ALL`.
+
+The icon inside the Windows executable is always the default one. The Start menu entry uses `krab.ico` next to the
+installed program instead, which is written again when another icon is picked. On macOS the app in Finder keeps the
+icon it was installed with; the menu bar changes at once.
 
 After changing it, regenerate the icon files and every picture that shows it:
 

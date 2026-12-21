@@ -866,7 +866,8 @@ fn draw_tone_icon(c: &mut Canvas, tone: Tone, at: Pt, size: f32, col: Color) {
         }
         Tone::Info => {
             let r = size * 0.55;
-            crate::brand::draw_mark(c, RectF::new(at.x - r, at.y - r, 2.0 * r, 2.0 * r), false);
+            let r = RectF::new(at.x - r, at.y - r, 2.0 * r, 2.0 * r);
+            crate::brand::draw_sign(c, r, crate::brand::current(), col);
         }
     }
 }

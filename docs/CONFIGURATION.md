@@ -53,6 +53,7 @@ color_format = "hex"           # what the colour picker copies: hex | rgb | hsl
 history = true                 # recent snips in the tray menu
 frame = false                  # put every snip on a background
 frame_colors = "#F46623, #7B2FF7"
+app_icon = "frame-orange"      # frame-orange | frame-dark | frame-light | crab-orange | crab-dark | crab-light
 auto_update = true             # install new versions automatically
 hide_from_capture = false      # hide all Krab windows from screen recordings and captures
 ```

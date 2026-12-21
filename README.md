@@ -113,6 +113,7 @@ Everything the Windows Snipping Tool does day to day, plus a few things it does 
 | Tray / menu bar icon and start with the system | yes |
 | Global shortcuts for snips and recording, changeable in the settings | yes (Linux: on X11) |
 | Settings window | yes |
+| Pick the app icon: two drawings, three colours each | yes |
 | Notifications: pick the corner (or the middle, top or bottom) and the size; hover to keep one and to edit the snip or show it in its folder, click to open it | yes (Windows, macOS) |
 | Optional border around every snip | yes |
 | Multiple monitors | yes, one overlay per monitor (one selection at a time) |

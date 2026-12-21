@@ -1,4 +1,4 @@
-//! Renders every icon and the app mark to `target/icon-sheet.png` so they can
+//! Renders every icon and the app icons to `target/icon-sheet.png` so they can
 //! be checked by eye while drawing them.
 //!
 //! `cargo run --example icon_sheet`
@@ -6,6 +6,7 @@
 //! Each icon appears three times: large on its 24px grid (with the 2px safe
 //! area outlined), at toolbar size, and at toolbar size on a 1x display.
 
+use krab::brand::Mark;
 use krab::geom::{Pt, RectF};
 use krab::gfx::icons::{self, Icon};
 use krab::gfx::{argb_to_rgba, rrect_path, theme, Canvas, Color};
@@ -15,7 +16,8 @@ const BIG: f32 = 96.0;
 const COLS: usize = 8;
 
 fn main() {
-    let rows = icons::ALL.len().div_ceil(COLS) + 1;
+    let icon_rows = icons::ALL.len().div_ceil(COLS);
+    let rows = icon_rows + Mark::ALL.len();
     let (w, h) = (
         (CELL * COLS as f32) as u32,
         (CELL * rows as f32 + 40.0) as u32,
@@ -32,23 +34,26 @@ fn main() {
         draw_cell(&mut c, *icon, x0, y0);
     }
 
-    // The app mark: badge (app icon) and bare crab (tray) at several sizes.
-    let y = (rows - 1) as f32 * CELL + 20.0;
-    let mut x = 20.0;
-    for (size, badge) in [
-        (128.0, true),
-        (64.0, true),
-        (32.0, true),
-        (64.0, false),
-        (32.0, false),
-        (16.0, false),
-    ] {
-        krab::brand::draw_mark(
-            &mut c,
-            RectF::new(x, y + (128.0 - size) / 2.0, size, size),
-            badge,
-        );
-        x += size + 30.0;
+    // The app icons, one row each: large, and the way tiny sizes show them.
+    let top = icon_rows as f32 * CELL + 20.0;
+    for (i, mark) in Mark::ALL.into_iter().enumerate() {
+        let (mut x, y) = (20.0, top + i as f32 * CELL);
+        for (size, small) in [
+            (128.0, false),
+            (64.0, false),
+            (48.0, false),
+            (32.0, false),
+            (32.0, true),
+            (24.0, true),
+            (20.0, true),
+            (16.0, true),
+        ] {
+            let at = RectF::new(x, y + (128.0 - size) / 2.0, size, size);
+            krab::brand::draw_mark(&mut c, at, mark, small);
+            x += size + 30.0;
+        }
+        let at = RectF::new(x, y + 48.0, 32.0, 32.0);
+        krab::brand::draw_sign(&mut c, at, mark, theme::ACCENT);
     }
 
     std::fs::create_dir_all("target").unwrap();
