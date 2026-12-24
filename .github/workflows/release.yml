@@ -18,7 +18,7 @@ jobs:
   check-version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Tag matches Cargo.toml
         if: startsWith(github.ref, 'refs/tags/')
         run: |
@@ -32,7 +32,7 @@ jobs:
     needs: check-version
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release --locked
       - name: Package
@@ -47,7 +47,7 @@ jobs:
           Compress-Archive -Path dist/* -DestinationPath krab-windows-x64.zip
           # The bare executable is what the built-in updater downloads.
           Copy-Item target/release/krab.exe krab-windows-x64.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: krab-windows-x64
           path: |
@@ -58,7 +58,7 @@ jobs:
     needs: check-version
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -80,7 +80,7 @@ jobs:
           cp README.md LICENSE dist/
           tar -czf krab-macos-universal.tar.gz -C dist .
           cp dist/krab krab-macos-universal
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: krab-macos-universal
           path: |
@@ -91,7 +91,7 @@ jobs:
     needs: check-version
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Install build dependencies
         run: |
@@ -106,7 +106,7 @@ jobs:
           cp assets/icon.png dist/krab.png
           tar -czf krab-linux-x86_64.tar.gz -C dist .
           cp target/release/krab krab-linux-x86_64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: krab-linux-x86_64
           path: |
@@ -118,7 +118,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
       - name: Checksums
@@ -127,7 +127,7 @@ jobs:
             krab-macos-universal.tar.gz krab-macos-universal \
             krab-linux-x86_64.tar.gz krab-linux-x86_64 > SHA256SUMS
           cat SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
