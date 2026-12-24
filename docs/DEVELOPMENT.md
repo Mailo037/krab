@@ -35,6 +35,18 @@ synthetic mouse and keyboard input (they take over the pointer for a few seconds
 
 CI builds and tests every commit on Windows, macOS and Linux (`.github/workflows/ci.yml`).
 
+### Trying a commit without building it
+
+Every successful CI run keeps its Windows build for 7 days. Download `krab-windows-x64` from the run's page under
+"Artifacts", or get the newest one from `main` with the GitHub CLI:
+
+```powershell
+$id = gh run list --workflow ci.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+gh run download $id --name krab-windows-x64 --dir "$env:TEMP\krab-$id"
+```
+
+Set `KRAB_NO_INSTALL=1` before starting it if it should not replace your installed Krab.
+
 ### Platform status
 
 Windows is where Krab is developed and tested by hand, including the end-to-end scripts above. macOS and
