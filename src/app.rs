@@ -209,6 +209,20 @@ fn live_monitor(m: Option<MonitorHandle>) -> Option<MonitorHandle> {
     m.filter(crate::platform::monitor_alive)
 }
 
+/// Whether a pre-made overlay window still lies exactly on its monitor, given
+/// as [`monitor_key`]. Windows moves windows, hidden ones too, to another
+/// monitor when theirs goes to sleep or is unplugged and does not bring them
+/// back, and leaves their size alone when a monitor is rotated or changes its
+/// resolution. The capture would be stretched over the wrong screen.
+fn covers_monitor(window: &Window, (x, y, w, h): (i32, i32, u32, u32)) -> bool {
+    // Elsewhere the window is only put in place when it is shown.
+    if !cfg!(windows) {
+        return true;
+    }
+    let placed = window.outer_position();
+    placed.is_ok_and(|p| (p.x, p.y) == (x, y)) && window.inner_size() == PhysicalSize::new(w, h)
+}
+
 // Toasts are native notifications on Linux, so only one anchor is used there.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -858,9 +872,12 @@ impl App {
             .available_monitors()
             .filter_map(|m| monitor_key(&m).map(|k| (m, k)))
             .collect();
-        // Windows of monitors that are gone (or changed) are dropped.
+        // Windows of monitors that are gone (or changed) are dropped, and so
+        // are those that are no longer where their monitor is.
         self.pool.retain(|p| {
-            monitor_key(&p.monitor).is_some_and(|key| monitors.iter().any(|(_, k)| *k == key))
+            monitor_key(&p.monitor).is_some_and(|key| {
+                monitors.iter().any(|(_, k)| *k == key) && covers_monitor(&p.window, key)
+            })
         });
         for (m, (x, y, w, h)) in monitors {
             if self
