@@ -1,5 +1,5 @@
 //! The title bar Krab draws itself, for the settings and the edit window:
-//! the window buttons on the right, the title in the middle, and the edges that
+//! the window buttons on the right, the title of the edit window in the middle, and the edges that
 //! resize the window. Sizes are logical pixels.
 
 use crate::geom::{Pt, RectF};

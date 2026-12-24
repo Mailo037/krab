@@ -98,6 +98,8 @@ pub struct Args {
     pub exit_after_ms: Option<u64>,
     /// `--update` started automatically: no output, no restart prompts.
     pub background: bool,
+    /// Started from the jump list, which first has to fade out.
+    pub from_menu: bool,
     /// This daemon replaces one that just installed an update.
     pub updated: bool,
     /// This daemon was just installed as an application.
@@ -275,6 +277,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
         trace: false,
         exit_after_ms: None,
         background: false,
+        from_menu: false,
         updated: false,
         installed: false,
         restarted: false,
@@ -343,6 +346,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
             }
             "--update" | "update" => command = Some(Command::Update),
             "--background" => out.background = true,
+            "--from-menu" => out.from_menu = true,
             "--updated" => out.updated = true,
             "--installed" => out.installed = true,
             "--restarted" => out.restarted = true,

@@ -55,6 +55,8 @@ fn main() -> ExitCode {
         Command::HoldClipboard { kind, path } => hold_clipboard(&kind, &path),
         Command::Quit => {
             platform::attach_console();
+            // It may have to ask about unsaved changes.
+            platform::allow_foreground_handoff();
             match ipc::send(&Message::Quit) {
                 Ok(()) => term::line(term::state(true, "Krab stopped.")),
                 Err(_) => term::line(term::state(false, "Krab is not running in the background.")),
@@ -126,6 +128,7 @@ fn main() -> ExitCode {
             }
         }
         Command::Settings => {
+            platform::allow_foreground_handoff();
             if ipc::send(&Message::Settings).is_ok() {
                 Ok(())
             } else {
@@ -215,6 +218,10 @@ fn main() -> ExitCode {
 fn snip(args: &Args, req: Request) -> Result<(), String> {
     if args.is_headless() {
         return capture_now(args, &req);
+    }
+    if args.from_menu {
+        // Keep the closing menu out of the picture.
+        std::thread::sleep(Duration::from_millis(220));
     }
     // If Krab already runs in the background, let it do the work: its
     // process is warm, so this path is the fastest of all.

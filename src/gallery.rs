@@ -90,10 +90,12 @@ pub struct ThumbKey {
 
 /// Everything there is to list. Reads the disk, so not for the UI thread.
 pub fn list(cfg: &Config) -> Vec<Item> {
-    list_in(&cfg.save_dir(), &crate::history::dir())
+    // Recordings have a folder of their own unless one was chosen for both.
+    let saved = [cfg.save_dir(), cfg.video_dir()];
+    list_in(&saved, &crate::history::dir())
 }
 
-fn list_in(saved: &Path, history: &Path) -> Vec<Item> {
+fn list_in(saved: &[PathBuf], history: &Path) -> Vec<Item> {
     let full = crate::full::index(&history.join("full"));
     let mut seen = HashSet::new();
     let mut items: Vec<Item> = crate::history::list_in(history)
@@ -108,7 +110,8 @@ fn list_in(saved: &Path, history: &Path) -> Vec<Item> {
             video: false,
         })
         .collect();
-    for e in std::fs::read_dir(saved).into_iter().flatten().flatten() {
+    let files = saved.iter().filter_map(|dir| std::fs::read_dir(dir).ok());
+    for e in files.flatten().flatten() {
         let path = e.path();
         // The folder may hold other programs' pictures too.
         if !e.file_name().to_string_lossy().starts_with("Krab_") || !seen.insert(path.clone()) {
@@ -307,13 +310,28 @@ mod tests {
         std::fs::write(saved.join("Krab_3.mp4"), "video").unwrap();
         std::fs::write(saved.join("Krab_4.txt"), "text").unwrap();
 
-        let items = list_in(&saved, &history);
-        assert_eq!(items.len(), 4);
+        let videos = dir.join("videos");
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::write(videos.join("Krab_5.mp4"), "video").unwrap();
+        std::fs::write(videos.join("Holiday.mp4"), "video").unwrap();
+
+        // One folder for both does not list anything twice.
+        let both = [saved.clone(), saved.clone()];
+        assert_eq!(list_in(&both, &history).len(), 4);
+        // Nor does a missing one hide the other.
+        let missing = [dir.join("missing"), videos.clone()];
+        assert!(list_in(&missing, &history)
+            .iter()
+            .any(|i| i.name() == "Krab_5.mp4"));
+
+        let items = list_in(&[saved, videos], &history);
+        assert_eq!(items.len(), 5);
         let find = |n: &str| items.iter().find(|i| i.name() == n).unwrap();
         assert_eq!(find("Krab_1.png").details(), "8 \u{00D7} 4");
         assert_eq!(find("Krab_2.jpg").details(), "6 \u{00D7} 3");
         assert_eq!(find("Krab_3.mp4").details(), "MP4 recording");
         assert!(find("Krab_3.mp4").thumb().is_none());
+        assert!(find("Krab_5.mp4").video);
         let t = thumb(&ThumbKey {
             path: snip,
             crop: Some(RectI::new(6, 0, 9, 9)),

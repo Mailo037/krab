@@ -34,7 +34,8 @@ Turn on *Start when I log in* in the settings to have it there right away.
 window, `Alt+Shift+V` for a recording, `Alt+Shift+D` to draw on the screen,
 `Alt+Shift+C` to remove the drawings and `Alt+Shift+K` to open the settings.
 Windows 11 puts new tray icons into the overflow menu (the `^` arrow); drag Krab onto the taskbar to keep it in
-sight. If Windows opens its own Snipping Tool on `PrintScreen`, the settings window offers to turn that off.
+sight. Right-click Krab on the taskbar, or select it in the Start menu search, for a new snip, a recording, the
+settings or to quit it. If Windows opens its own Snipping Tool on `PrintScreen`, the settings window offers to turn that off.
 
 **macOS** - the first capture asks for the *Screen Recording* permission (System Settings > Privacy & Security).
 The program is not signed; remove the quarantine flag after downloading (`xattr -d com.apple.quarantine krab`)

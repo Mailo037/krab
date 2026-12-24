@@ -11,3 +11,5 @@ mod unix;
 pub use self::unix::*;
 
 pub mod autostart;
+#[cfg(windows)]
+pub mod jumplist;

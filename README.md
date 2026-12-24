@@ -111,6 +111,7 @@ Everything the Windows Snipping Tool does day to day, plus a few things it does 
 | Save only the drawing (see-through), or with what is behind it | yes |
 | Open the snip in another app | yes (system default app) |
 | Tray / menu bar icon and start with the system | yes |
+| New snip, recording, settings and quit in the Start menu search and on the taskbar button (right-click) | yes (Windows) |
 | Global shortcuts for snips and recording, changeable in the settings | yes (Linux: on X11) |
 | Settings window | yes |
 | Pick the app icon: two drawings, three colours each | yes |

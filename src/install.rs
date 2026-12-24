@@ -370,6 +370,19 @@ mod imp {
             let _ = install_launcher(&dir);
             update_user_path(&dir, true);
         }
+        register_tasks();
+    }
+
+    /// The tasks in the Start menu search and on the taskbar button.
+    fn register_tasks() {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let own = icon_file(exe.parent().unwrap_or(&exe));
+        let icon = if own.exists() { &own } else { &exe };
+        if let Err(e) = crate::platform::jumplist::register(&exe, icon) {
+            eprintln!("krab: jump list unavailable: {e}");
+        }
     }
 
     /// The icon of the Start menu entry. It has a file of its own, because
@@ -411,6 +424,9 @@ mod imp {
     pub fn uninstall() -> Result<(), String> {
         if let Some(lnk) = shortcut() {
             let _ = std::fs::remove_file(lnk);
+        }
+        if is_installed() {
+            let _ = crate::platform::jumplist::unregister();
         }
         let key = wide(UNINSTALL_KEY);
         unsafe {

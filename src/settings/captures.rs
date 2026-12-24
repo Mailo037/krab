@@ -21,6 +21,8 @@ const MAX_THUMBS: usize = 300;
 const MAX_PIXELS: usize = MAX_THUMBS * (gallery::THUMB.0 * gallery::THUMB.1) as usize;
 /// Height of the search field on top of a long list of options.
 const FIND: f32 = 34.0;
+/// The search field above the captures is at least this wide.
+const MIN_FIND: f32 = 120.0;
 const POPUP_FADE: Duration = Duration::from_millis(130);
 
 /// What can be done with a capture.
@@ -140,6 +142,17 @@ impl CaptureFilter {
     fn all() -> [Self; 4] {
         [Self::All, Self::Images, Self::Videos, Self::Full]
     }
+
+    /// Width of the filter pill: fits the longest label, so the pill keeps
+    /// its size whichever filter is picked.
+    fn pill_width() -> f32 {
+        let widest = Self::all()
+            .iter()
+            .map(|f| text::ui().measure(f.label(), 11.5))
+            .fold(0.0, f32::max);
+        // Text inset on the left, the chevron and its margin on the right.
+        (12.0 + widest + 30.0).ceil()
+    }
 }
 
 #[derive(Default)]
@@ -192,6 +205,14 @@ pub(super) fn bytes(n: u64) -> String {
         0..=999_999 => format!("{} KB", n.div_ceil(1000)),
         1_000_000..=999_999_999 => format!("{} MB", n / 1_000_000),
         _ => format!("{:.1} GB", n as f64 / 1e9),
+    }
+}
+
+/// "1 capture", "12 captures"
+fn count_label(n: usize) -> String {
+    match n {
+        1 => "1 capture".into(),
+        _ => format!("{n} captures"),
     }
 }
 
@@ -754,10 +775,11 @@ impl Settings {
                 } else {
                     view_left - 86.0
                 };
+                let filter_w = CaptureFilter::pill_width();
                 let under = RectF::new(
-                    filter_right - 86.0,
+                    filter_right - filter_w,
                     HEADER + 8.0,
-                    86.0,
+                    filter_w,
                     32.0,
                 );
                 self.open_popup(Popup::Filter { under });
@@ -916,19 +938,12 @@ impl Settings {
             draw_zoom(p, inner.right(), cy, cols, column_range(inner.w), hits);
             return;
         }
-        if self.captures.loaded {
-            let count = if n == 1 {
-                "1 capture".to_string()
-            } else {
-                format!("{n} captures")
-            };
-            p.text(&count, inner.x, cy + 5.0, 12.5, theme::TEXT_DIM);
-        }
         // Search and filter stay in the header so the gallery can be narrowed
         // without leaving the page.
         let seg = RectF::new(inner.right() - 70.0, cy - 16.0, 70.0, 32.0);
         let filter_right = if list { seg.x - 8.0 } else { seg.x - 86.0 };
-        let filter = RectF::new(filter_right - 86.0, cy - 16.0, 86.0, 32.0);
+        let filter_w = CaptureFilter::pill_width();
+        let filter = RectF::new(filter_right - filter_w, cy - 16.0, filter_w, 32.0);
         p.control(filter, filter.h / 2.0, Hit::Capture(CapHit::Filter));
         p.text(
             self.captures.capture_filter.label(),
@@ -945,7 +960,25 @@ impl Settings {
             theme::TEXT_DIM,
         );
         hits.push((filter, Hit::Capture(CapHit::Filter)));
-        let search = RectF::new(filter.x - 8.0 - 160.0, cy - 16.0, 160.0, 32.0);
+        // The search field leaves room for the count of all captures, so that
+        // it keeps its size while it narrows them down.
+        let search_right = filter.x - 8.0;
+        let all = self.captures.items.len();
+        let beside = |count: &str| {
+            let count_w = text::ui().measure(count, 12.5 * p.s) / p.s;
+            (search_right - inner.x - count_w - 12.0).min(160.0)
+        };
+        let mut search_w = beside(&count_label(all));
+        let mut count = count_label(n);
+        if search_w < MIN_FIND {
+            // Only the number, or there is no room to type.
+            search_w = beside(&all.to_string());
+            count = n.to_string();
+        }
+        if self.captures.loaded {
+            p.text(&count, inner.x, cy + 5.0, 12.5, theme::TEXT_DIM);
+        }
+        let search = RectF::new(search_right - search_w, cy - 16.0, search_w, 32.0);
         p.control(search, search.h / 2.0, Hit::Capture(CapHit::CaptureFind));
         let at = p.pt(Pt::new(search.x + 16.0, cy));
         icons::draw(p.c, Icon::Search, at, 15.0 * p.s, theme::TEXT_DIM);
@@ -1248,7 +1281,7 @@ impl Settings {
                     ("Delete full capture", Icon::Trash),
                 ];
                 let w = labels.iter().map(|(t, _)| measure(t)).fold(0.0, f32::max) + 60.0;
-                let h = labels.len() as f32 * MENU_ROW + 8.0;
+                let h = labels.len() as f32 * MENU_ROW + 12.0;
                 let frame = keep(w, h, at.x, at.y);
                 let rows: Vec<RectF> = (0..labels.len())
                     .map(|i| RectF::new(frame.x + 6.0, frame.y + 6.0 + i as f32 * MENU_ROW, w - 12.0, MENU_ROW))
@@ -1422,7 +1455,7 @@ impl Settings {
             Popup::Filter { under } => {
                 let labels = CaptureFilter::all();
                 let w = 150.0;
-                let h = labels.len() as f32 * MENU_ROW + 8.0;
+                let h = labels.len() as f32 * MENU_ROW + 12.0;
                 let frame = keep(w, h, under.right() - w, under.bottom() + 4.0);
                 p.c.layer(alpha, 0.0, 0.0, |c| {
                     let mut p = Painter { c, s, hover };
@@ -1845,6 +1878,32 @@ mod tests {
             .filter(|(_, hit)| *hit == Hit::Capture(CapHit::Part(0)))
             .count();
         assert_eq!(edit_hits, 2, "the tile and its visible edit button are clickable");
+    }
+
+    #[test]
+    fn the_count_does_not_run_into_the_search_field() {
+        // As many as are ever listed, in the narrowest window.
+        let mut s = page((0..2000).map(|n| item(n, false, false)).collect());
+        let search = |s: &Settings| {
+            let hit = Hit::Capture(CapHit::CaptureFind);
+            s.hits.iter().find(|(_, h)| *h == hit).unwrap().0
+        };
+        for list in [false, true] {
+            click(&mut s, CapHit::View(list));
+            frame(&mut s);
+            let r = search(&s);
+            let left = SIDE + 16.0;
+            // The grid has less room, as it can be zoomed.
+            let count = if list { "2000 captures" } else { "2000" };
+            let count = text::ui().measure(count, 12.5);
+            assert!(left + count + 8.0 <= r.x, "{r:?}");
+            assert!(r.w >= MIN_FIND, "{r:?}");
+            // Typing does not move the field.
+            s.capture_find_input("Krab_1999");
+            frame(&mut s);
+            assert_eq!(search(&s), r);
+            s.capture_find_backspace(true);
+        }
     }
 
     #[test]

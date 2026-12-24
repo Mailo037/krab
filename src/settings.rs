@@ -1500,11 +1500,18 @@ impl Settings {
         };
         let over = controls.iter().find(|(_, c)| p.hover == Some(hit(*c)));
         let over = over.map(|(_, c)| *c);
-        titlebar::draw_title(p.c, scale, vw, HEADER, "Krab");
         titlebar::draw_controls(p.c, scale, &controls, over, self.fullscreen);
-        // On the left, over the sidebar it folds, in line with its icons.
+        // On the left the icon, in line with those of the navigation, then the
+        // name and the button that folds the navigation.
+        let cy = HEADER / 2.0;
+        let icon = RectF::new(20.0, cy - 10.0, 20.0, 20.0);
+        brand::draw_mark(p.c, p.r(icon), self.cfg.mark(), true);
+        let (name, em) = ("Krab", 13.0);
+        let x = icon.right() + 8.0;
+        let baseline = text::ui().baseline_for_center(cy, em);
+        p.text(name, x, baseline, em, theme::TEXT);
         let bar = RectF {
-            x: 16.0,
+            x: x + text::ui().measure(name, em * scale) / scale + 8.0,
             ..controls[0].0
         };
         if p.hover == Some(Hit::Sidebar) {
