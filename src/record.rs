@@ -16,7 +16,7 @@ use crate::platform;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,8 @@ pub struct Control {
     stop: AtomicBool,
     paused: AtomicBool,
     start: Instant,
+    /// When it was stopped, as an offset from `start`; the clock ends there.
+    stopped: OnceLock<Duration>,
     /// Pauses as offsets from `start`; the last one is open while paused.
     pauses: Mutex<Vec<(Duration, Option<Duration>)>>,
 }
@@ -47,11 +49,21 @@ impl Control {
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             start,
+            stopped: OnceLock::new(),
             pauses: Mutex::new(Vec::new()),
         }
     }
 
+    /// Wall time since the start, until it was stopped.
+    fn wall(&self) -> Duration {
+        self.stopped
+            .get()
+            .copied()
+            .unwrap_or_else(|| self.start.elapsed())
+    }
+
     pub fn stop(&self) {
+        self.stopped.get_or_init(|| self.start.elapsed());
         self.stop.store(true, Ordering::SeqCst);
     }
 
@@ -65,7 +77,7 @@ impl Control {
 
     pub fn set_paused(&self, on: bool) {
         let mut pauses = self.pauses.lock().unwrap();
-        let now = self.start.elapsed();
+        let now = self.wall();
         if on && !self.is_paused() {
             pauses.push((now, None));
         } else if !on && self.is_paused() {
@@ -86,7 +98,7 @@ impl Control {
     /// Recorded time: wall time minus pauses.
     pub fn elapsed(&self) -> Duration {
         let pauses = self.pauses.lock().unwrap();
-        let mut now = self.start.elapsed();
+        let mut now = self.wall();
         let mut paused = Duration::ZERO;
         for (from, to) in pauses.iter() {
             match to {
@@ -99,7 +111,7 @@ impl Control {
 
     /// Finished pauses in seconds since the start (wall time).
     pub fn pauses(&self) -> Vec<(f64, f64)> {
-        let now = self.start.elapsed();
+        let now = self.wall();
         self.pauses
             .lock()
             .unwrap()
@@ -214,6 +226,7 @@ impl Recorder {
         let control = Arc::new(Control::new());
         let ctl = control.clone();
         std::thread::spawn(move || {
+            platform::prefer_this_thread();
             on_done(run(monitor, monitor_native, even(local), &settings, &ctl));
         });
         Recorder { control }
@@ -319,7 +332,7 @@ fn ffmpeg() -> Command {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    platform::hide_console(&mut cmd);
+    platform::prefer(&mut cmd);
     cmd
 }
 
@@ -426,6 +439,13 @@ fn run(
             "MP4 recording needs ffmpeg (install ffmpeg or switch to GIF in Settings)".into(),
         );
     }
+    // Sound on Windows is lined up with the recording clock; elsewhere it
+    // begins when its capture does, and the picture has to begin with it.
+    let t0 = if cfg!(windows) || s.audio == audio::Source::Off {
+        Duration::ZERO
+    } else {
+        control.elapsed()
+    };
     let audio = (s.audio != audio::Source::Off)
         .then(|| audio::Capture::start(s.audio, &s.dir, control.clone()));
     let video = match &audio {
@@ -437,12 +457,12 @@ fn run(
     let use_ffmpeg = enc.is_some();
     let result: Result<PathBuf, String> = match enc {
         Some(enc) => {
-            let mut r = encode_mp4(&mut grab, w, h, fps, &video, control, enc);
+            let mut r = encode_mp4(&mut grab, w, h, fps, &video, control, t0, enc);
             if let Err(e) = &r {
                 // A hardware encoder that fails right away: carry on in software.
                 if enc != Encoder::Software && e.frames < 2 * fps as u64 && !control.is_stopping() {
                     eprintln!("krab: {} failed ({}), using x264", enc.label(), e.msg);
-                    r = encode_mp4(&mut grab, w, h, fps, &video, control, Encoder::Software);
+                    r = encode_mp4(&mut grab, w, h, fps, &video, control, t0, Encoder::Software);
                 }
             }
             r.map_err(|e| e.msg)
@@ -450,7 +470,7 @@ fn run(
         None => {
             #[cfg(windows)]
             {
-                mf::encode_mp4(&mut grab, w, h, fps, &video, control)
+                mf::encode_mp4(&mut grab, w, h, fps, &video, control, t0)
             }
             #[cfg(not(windows))]
             {
@@ -508,7 +528,202 @@ pub struct EncodeError {
     pub frames: u64,
 }
 
-/// Stream frames into ffmpeg until `control` says stop.
+/// Frames waiting for the encoder; beyond that, new ones are skipped.
+const QUEUE: usize = 3;
+
+enum Msg {
+    /// Pixels and the slot (in frames since the start) they were grabbed in.
+    Frame(Vec<u32>, u64),
+    /// The recording ends in this slot.
+    End(u64),
+}
+
+/// The encoder's end of [`pump`].
+struct Frames {
+    rx: mpsc::Receiver<Msg>,
+    /// Used buffers go back to the grabbing side.
+    spare: mpsc::Sender<Vec<u32>>,
+    last: Option<(Vec<u32>, u64)>,
+    taken: Arc<AtomicU64>,
+}
+
+impl Frames {
+    /// The next frame and its slot; slots only ever go up, but may skip some.
+    /// `None` once the recording is over.
+    fn next(&mut self) -> Option<(&[u32], u64)> {
+        match self.rx.recv().ok()? {
+            Msg::Frame(px, slot) => {
+                if let Some((old, _)) = self.last.replace((px, slot)) {
+                    let _ = self.spare.send(old);
+                }
+            }
+            // Show the last picture right up to the end.
+            Msg::End(slot) => match &mut self.last {
+                Some((_, at)) if *at < slot => *at = slot,
+                _ => return None,
+            },
+        }
+        self.taken.fetch_add(1, Ordering::Relaxed);
+        self.last.as_ref().map(|(px, slot)| (px.as_slice(), *slot))
+    }
+}
+
+/// Grab frames at `fps` until `control` says stop and hand them to `encode`,
+/// which runs on a thread of its own.
+///
+/// Every frame carries the time it was grabbed at, counted from `t0` on the
+/// recording clock. An encoder that cannot keep up therefore costs some
+/// frames, but never makes the video shorter than the recording.
+fn pump(
+    grab: FrameSource,
+    fps: u32,
+    control: &Control,
+    t0: Duration,
+    encode: impl FnOnce(&mut Frames) -> Result<(), String> + Send,
+) -> Result<(), EncodeError> {
+    let taken = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = mpsc::sync_channel(QUEUE);
+    let (spare_tx, spare_rx) = mpsc::channel();
+    let mut frames = Frames {
+        rx,
+        spare: spare_tx,
+        last: None,
+        taken: taken.clone(),
+    };
+    let clock = || control.elapsed().saturating_sub(t0);
+    let slot_now = || (clock().as_secs_f64() * fps as f64) as u64;
+
+    let result = std::thread::scope(|scope| {
+        // Owns `frames`, so sending fails as soon as the encoder gives up.
+        let encoder = scope.spawn(move || {
+            platform::prefer_this_thread();
+            encode(&mut frames)
+        });
+        let mut grabbed = Ok(());
+        let mut last: Option<u64> = None;
+        // A frame the encoder had no room for.
+        let mut skipped: Option<Vec<u32>> = None;
+        while last.is_none() || !control.is_stopping() {
+            if last.is_some() && control.is_paused() {
+                std::thread::sleep(Duration::from_millis(15));
+                continue;
+            }
+            // The first frame opens the video, however long the start took.
+            let slot = last.map_or(0, |l| slot_now().max(l + 1));
+            let mut frame = skipped
+                .take()
+                .or_else(|| spare_rx.try_recv().ok())
+                .unwrap_or_default();
+            if let Err(e) = grab(&mut frame) {
+                grabbed = Err(e);
+                break;
+            }
+            last = Some(slot);
+            match tx.try_send(Msg::Frame(frame, slot)) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(Msg::Frame(frame, _))) => skipped = Some(frame),
+                Err(_) => break,
+            }
+            let next = Duration::from_secs_f64((slot + 1) as f64 / fps as f64);
+            if let Some(wait) = next.checked_sub(clock()) {
+                std::thread::sleep(wait);
+            }
+        }
+        if grabbed.is_ok() {
+            let end = slot_now().max(last.unwrap_or(0));
+            // These wait for room; they only fail when the encoder is gone,
+            // and then its own error says why.
+            let _ = match skipped {
+                Some(frame) => tx.send(Msg::Frame(frame, end)),
+                None => tx.send(Msg::End(end)),
+            };
+        }
+        drop(tx);
+        let encoded = encoder
+            .join()
+            .unwrap_or_else(|_| Err("the video encoder crashed".into()));
+        grabbed.and(encoded)
+    });
+    result.map_err(|msg| EncodeError {
+        msg,
+        frames: taken.load(Ordering::Relaxed),
+    })
+}
+
+/// Just enough Matroska to stream raw frames with timestamps into ffmpeg
+/// (its plain raw video input knows only a fixed frame rate).
+mod mkv {
+    fn element(out: &mut Vec<u8>, id: &[u8], body: &[u8]) {
+        out.extend_from_slice(id);
+        size(out, body.len() as u64);
+        out.extend_from_slice(body);
+    }
+
+    /// An element size, always in the 8 byte form.
+    fn size(out: &mut Vec<u8>, n: u64) {
+        out.extend_from_slice(&(n | 1 << 56).to_be_bytes());
+    }
+
+    fn uint(out: &mut Vec<u8>, id: &[u8], v: u64) {
+        element(out, id, &v.to_be_bytes());
+    }
+
+    /// Everything before the first frame. One tick is one frame at `fps`.
+    pub fn header(w: u32, h: u32, fps: u32) -> Vec<u8> {
+        let tick = 1_000_000_000 / fps as u64;
+        let mut ebml = Vec::new();
+        element(&mut ebml, &[0x42, 0x82], b"matroska"); // DocType
+        uint(&mut ebml, &[0x42, 0x87], 4); // DocTypeVersion
+        uint(&mut ebml, &[0x42, 0x85], 2); // DocTypeReadVersion
+
+        let mut info = Vec::new();
+        uint(&mut info, &[0x2A, 0xD7, 0xB1], tick); // TimestampScale
+
+        let mut video = Vec::new();
+        uint(&mut video, &[0xB0], w as u64); // PixelWidth
+        uint(&mut video, &[0xBA], h as u64); // PixelHeight
+        element(&mut video, &[0x2E, 0xB5, 0x24], b"BGRA"); // ColourSpace
+
+        let mut track = Vec::new();
+        uint(&mut track, &[0xD7], 1); // TrackNumber
+        uint(&mut track, &[0x73, 0xC5], 1); // TrackUID
+        uint(&mut track, &[0x83], 1); // TrackType: video
+        element(&mut track, &[0x86], b"V_UNCOMPRESSED"); // CodecID
+        uint(&mut track, &[0x23, 0xE3, 0x83], tick); // DefaultDuration
+        element(&mut track, &[0xE0], &video);
+        let mut tracks = Vec::new();
+        element(&mut tracks, &[0xAE], &track);
+
+        let mut out = Vec::new();
+        element(&mut out, &[0x1A, 0x45, 0xDF, 0xA3], &ebml);
+        // The segment's size is unknown: it ends with the stream.
+        out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+        out.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        element(&mut out, &[0x15, 0x49, 0xA9, 0x66], &info);
+        element(&mut out, &[0x16, 0x54, 0xAE, 0x6B], &tracks);
+        out
+    }
+
+    /// What goes in front of a frame of `len` bytes: a cluster of its own.
+    pub fn frame_header(slot: u64, len: usize) -> Vec<u8> {
+        let mut time = Vec::new();
+        uint(&mut time, &[0xE7], slot);
+        // Track 1, no offset from the cluster's time, a keyframe.
+        let block = [0x81, 0, 0, 0x80];
+        let block_len = (block.len() + len) as u64;
+        let mut out = vec![0x1F, 0x43, 0xB6, 0x75];
+        size(&mut out, time.len() as u64 + 1 + 8 + block_len);
+        out.extend_from_slice(&time);
+        out.push(0xA3); // SimpleBlock
+        size(&mut out, block_len);
+        out.extend_from_slice(&block);
+        out
+    }
+}
+
+/// Stream frames into ffmpeg until `control` says stop. The video begins at
+/// `t0` on the recording clock.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_mp4(
     grab: FrameSource,
     w: u32,
@@ -516,29 +731,25 @@ pub fn encode_mp4(
     fps: u32,
     path: &Path,
     control: &Control,
+    t0: Duration,
     enc: Encoder,
 ) -> Result<PathBuf, EncodeError> {
     let fail = |msg: String, frames: u64| EncodeError { msg, frames };
     let path = path.to_path_buf();
     let mut cmd = Command::new("ffmpeg");
-    cmd.args([
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pixel_format",
-        "bgra",
-    ])
-    .args(["-video_size", &format!("{w}x{h}")])
-    .args(["-framerate", &fps.to_string(), "-i", "-"])
-    .args(enc.args())
-    .args(["-movflags", "+faststart"])
-    .arg(&path)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    platform::hide_console(&mut cmd);
+    cmd.args(["-y", "-loglevel", "error"])
+        // The header says it all: start without looking at the frames first.
+        .args(["-probesize", "32", "-analyzeduration", "0"])
+        .args(["-f", "matroska", "-i", "-"])
+        // Keep the timestamps instead of filling gaps with copies.
+        .args(["-fps_mode", "vfr"])
+        .args(enc.args())
+        .args(["-movflags", "+faststart"])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    platform::prefer(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| fail(format!("could not start ffmpeg: {e}"), 0))?;
@@ -547,57 +758,23 @@ pub fn encode_mp4(
         .take()
         .ok_or_else(|| fail("ffmpeg stdin unavailable".into(), 0))?;
 
-    let frame_time = Duration::from_secs_f64(1.0 / fps as f64);
-    // The stream's clock: recording time since this encoder started.
-    let t0 = control.elapsed();
-    let clock = || control.elapsed().saturating_sub(t0);
-    let mut frame = Vec::new();
-    let mut written: u64 = 0;
-    let mut result = Ok(());
-    while !control.is_stopping() {
-        if control.is_paused() {
-            std::thread::sleep(Duration::from_millis(15));
-            continue;
+    let result = pump(grab, fps, control, t0, move |frames| {
+        let gone = |_| format!("ffmpeg stopped unexpectedly ({})", enc.label());
+        pipe.write_all(&mkv::header(w, h, fps)).map_err(gone)?;
+        while let Some((px, slot)) = frames.next() {
+            let bytes: &[u8] = bytemuck::cast_slice(px);
+            pipe.write_all(&mkv::frame_header(slot, bytes.len()))
+                .and_then(|()| pipe.write_all(bytes))
+                .map_err(gone)?;
         }
-        if let Err(e) = grab(&mut frame) {
-            result = Err(fail(e, written));
-            break;
-        }
-        // The stream has a fixed frame rate: if grabbing fell behind, repeat
-        // the frame so playback speed stays true to the recorded time.
-        let due = (clock().as_secs_f64() * fps as f64) as u64 + 1;
-        let copies = due.saturating_sub(written).clamp(1, fps as u64);
-        let bytes: &[u8] = bytemuck::cast_slice(&frame);
-        let mut failed = false;
-        for _ in 0..copies {
-            if pipe.write_all(bytes).is_err() {
-                failed = true;
-                break;
-            }
-            written += 1;
-        }
-        if failed {
-            result = Err(fail(
-                format!("ffmpeg stopped unexpectedly ({})", enc.label()),
-                written,
-            ));
-            break;
-        }
-        let next = frame_time * written as u32;
-        if let Some(wait) = next.checked_sub(clock()) {
-            std::thread::sleep(wait);
-        }
-    }
-    drop(pipe);
-    let status = child.wait().map_err(|e| fail(e.to_string(), written))?;
+        Ok(())
+    });
+    let status = child.wait().map_err(|e| fail(e.to_string(), 0))?;
     result?;
     if status.success() && path.exists() {
         Ok(path)
     } else {
-        Err(fail(
-            "ffmpeg could not encode the recording".into(),
-            written,
-        ))
+        Err(fail("ffmpeg could not encode the recording".into(), 0))
     }
 }
 
@@ -780,7 +957,7 @@ mod mf {
     //! when `ffmpeg` is not installed so MP4 recordings and sound work out of
     //! the box on Windows.
 
-    use super::{Control, FrameSource};
+    use super::{Control, FrameSource, Frames};
     use crate::audio;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -910,62 +1087,57 @@ mod mf {
         fps: u32,
         path: &Path,
         control: &Control,
+        t0: Duration,
     ) -> Result<PathBuf, String> {
-        unsafe {
-            let _session = Session::start()?;
-            let e = |err: windows::core::Error| err.message();
-            let (writer, stream) = match make_writer(path, w, h, fps, true) {
-                Ok(ok) => ok,
-                Err(_) => make_writer(path, w, h, fps, false)?,
-            };
+        super::pump(grab, fps, control, t0, |frames| unsafe {
+            write_frames(frames, w, h, fps, path)
+        })
+        .map_err(|e| e.msg)?;
+        Ok(path.to_path_buf())
+    }
 
-            let frame_time = Duration::from_secs_f64(1.0 / fps as f64);
-            let frame_bytes = (w * h * 4) as usize;
-            let t0 = control.elapsed();
-            let clock = || control.elapsed().saturating_sub(t0);
-            let mut frame = Vec::new();
-            let mut written: u64 = 0;
-
-            while !control.is_stopping() {
-                if control.is_paused() {
-                    std::thread::sleep(Duration::from_millis(15));
-                    continue;
-                }
-                grab(&mut frame)?;
-                if frame.len() * 4 != frame_bytes {
-                    return Err("unexpected frame buffer size".into());
-                }
-                let due = (clock().as_secs_f64() * fps as f64) as u64 + 1;
-                let copies = due.saturating_sub(written).clamp(1, fps as u64);
-                let pts = (written * 10_000_000 / fps as u64) as i64;
-                let dur = (copies * 10_000_000 / fps as u64).max(1) as i64;
-
-                let buf = MFCreateMemoryBuffer(frame_bytes as u32).map_err(e)?;
-                let mut dst = std::ptr::null_mut();
-                buf.Lock(&mut dst, None, None).map_err(e)?;
-                let src: &[u8] = bytemuck::cast_slice(&frame);
-                std::ptr::copy_nonoverlapping(src.as_ptr(), dst, frame_bytes);
-                buf.Unlock().map_err(e)?;
-                buf.SetCurrentLength(frame_bytes as u32).map_err(e)?;
-
-                let sample = MFCreateSample().map_err(e)?;
-                sample.AddBuffer(&buf).map_err(e)?;
-                sample.SetSampleTime(pts).map_err(e)?;
-                sample.SetSampleDuration(dur).map_err(e)?;
-                writer.WriteSample(stream, &sample).map_err(e)?;
-                written += copies;
-
-                let next = frame_time * written as u32;
-                if let Some(wait) = next.checked_sub(clock()) {
-                    std::thread::sleep(wait);
-                }
+    unsafe fn write_frames(
+        frames: &mut Frames,
+        w: u32,
+        h: u32,
+        fps: u32,
+        path: &Path,
+    ) -> Result<(), String> {
+        let _session = Session::start()?;
+        let e = |err: windows::core::Error| err.message();
+        let (writer, stream) = match make_writer(path, w, h, fps, true) {
+            Ok(ok) => ok,
+            Err(_) => make_writer(path, w, h, fps, false)?,
+        };
+        let frame_bytes = (w * h * 4) as usize;
+        let mut any = false;
+        while let Some((px, slot)) = frames.next() {
+            let src: &[u8] = bytemuck::cast_slice(px);
+            if src.len() != frame_bytes {
+                return Err("unexpected frame buffer size".into());
             }
-            if written == 0 {
-                return Err("no frames were recorded".into());
-            }
-            writer.Finalize().map_err(e)?;
-            Ok(path.to_path_buf())
+            let buf = MFCreateMemoryBuffer(frame_bytes as u32).map_err(e)?;
+            let mut dst = std::ptr::null_mut();
+            buf.Lock(&mut dst, None, None).map_err(e)?;
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, frame_bytes);
+            buf.Unlock().map_err(e)?;
+            buf.SetCurrentLength(frame_bytes as u32).map_err(e)?;
+
+            let sample = MFCreateSample().map_err(e)?;
+            sample.AddBuffer(&buf).map_err(e)?;
+            sample
+                .SetSampleTime((slot * 10_000_000 / fps as u64) as i64)
+                .map_err(e)?;
+            sample
+                .SetSampleDuration((10_000_000 / fps as u64) as i64)
+                .map_err(e)?;
+            writer.WriteSample(stream, &sample).map_err(e)?;
+            any = true;
         }
+        if !any {
+            return Err("no frames were recorded".into());
+        }
+        writer.Finalize().map_err(e)
     }
 
     /// Copy the H.264 stream from `video` and encode mixed `tracks` as AAC into `out`.
@@ -1180,6 +1352,87 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_encoder_costs_frames_but_no_time() {
+        let mut src = synthetic(16, 16);
+        let control = stop_after(1000);
+        let mut slots = Vec::new();
+        pump(&mut src, 30, &control, Duration::ZERO, |frames| {
+            while let Some((_, slot)) = frames.next() {
+                slots.push(slot);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Ok(())
+        })
+        .map_err(|e| e.msg)
+        .unwrap();
+        assert_eq!(slots[0], 0);
+        assert!(slots.windows(2).all(|s| s[0] < s[1]), "{slots:?}");
+        assert!(slots.len() < 15, "no copies to catch up: {slots:?}");
+        // Stopped after a second: the video reaches that far.
+        assert!(*slots.last().unwrap() >= 29, "{slots:?}");
+    }
+
+    #[test]
+    fn the_clock_ends_when_the_recording_is_stopped() {
+        let control = Control::new();
+        std::thread::sleep(Duration::from_millis(20));
+        control.stop();
+        let at_stop = control.elapsed();
+        std::thread::sleep(Duration::from_millis(30));
+        control.stop();
+        assert_eq!(control.elapsed(), at_stop);
+    }
+
+    #[test]
+    fn a_failing_encoder_ends_the_recording() {
+        let mut src = synthetic(16, 16);
+        let control = Control::new();
+        let e = pump(&mut src, 30, &control, Duration::ZERO, |frames| {
+            frames.next();
+            Err("broken".into())
+        })
+        .unwrap_err();
+        assert_eq!((e.msg.as_str(), e.frames), ("broken", 1));
+    }
+
+    #[test]
+    fn skipped_frames_keep_their_time_in_the_mp4() {
+        if !ffmpeg_available() {
+            eprintln!("skipped: ffmpeg is not installed");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("krab-rec-slow-{}.mp4", std::process::id()));
+        let mut inner = synthetic(128, 96);
+        // Far slower than the frame rate.
+        let mut src = |frame: &mut Vec<u32>| {
+            std::thread::sleep(Duration::from_millis(400));
+            inner(frame)
+        };
+        encode_mp4(
+            &mut src,
+            128,
+            96,
+            30,
+            &path,
+            &stop_after(2000),
+            Duration::ZERO,
+            Encoder::Software,
+        )
+        .map_err(|e| e.msg)
+        .unwrap();
+        let info = Command::new("ffmpeg")
+            .args(["-hide_banner", "-i"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let info = String::from_utf8_lossy(&info.stderr);
+        let at = info.find("Duration: 00:00:").expect("a duration") + 16;
+        let secs: f32 = info[at..at + 5].parse().unwrap();
+        assert!(secs >= 1.9, "only {secs} s of 2 s");
+    }
+
+    #[test]
     fn mp4_recording_produces_a_playable_file() {
         if !ffmpeg_available() {
             eprintln!("skipped: ffmpeg is not installed");
@@ -1194,6 +1447,7 @@ mod tests {
             30,
             &path,
             &stop_after(700),
+            Duration::ZERO,
             Encoder::Software,
         )
         .map_err(|e| e.msg)
@@ -1274,6 +1528,7 @@ mod tests {
             30,
             &vid,
             &stop_after(500),
+            Duration::ZERO,
             Encoder::Software,
         )
         .map_err(|e| e.msg)
@@ -1317,7 +1572,7 @@ mod tests {
             }
             Ok(())
         };
-        if let Err(e) = mf::encode_mp4(&mut src, w, h, 30, &vid, &stop_after(500)) {
+        if let Err(e) = mf::encode_mp4(&mut src, w, h, 30, &vid, &stop_after(500), Duration::ZERO) {
             eprintln!("skipped: Media Foundation unavailable here ({e})");
             let _ = std::fs::remove_file(&vid);
             return;

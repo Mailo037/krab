@@ -28,6 +28,11 @@ pub fn message_cursor_pos() -> Option<(i32, i32)> {
 
 pub fn hide_console(_cmd: &mut std::process::Command) {}
 
+/// Only Windows needs (and allows) putting a recording first.
+pub fn prefer(_cmd: &mut std::process::Command) {}
+
+pub fn prefer_this_thread() {}
+
 /// Not known here; callers leave room for a panel or dock themselves.
 pub fn work_area(_m: &winit::monitor::MonitorHandle) -> Option<RectI> {
     None

@@ -849,6 +849,24 @@ pub fn hide_console(cmd: &mut std::process::Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
+/// Like [`hide_console`], and lets the helper go ahead of other programs, so
+/// a busy computer does not make a recording stutter.
+pub fn prefer(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+    cmd.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
+}
+
+/// Let the calling thread go ahead of other programs.
+pub fn prefer_this_thread() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
 // ---- Windows' own Print Screen snipping ---------------------------------------
 
 fn wide(s: &str) -> Vec<u16> {
